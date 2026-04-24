@@ -1,0 +1,57 @@
+{
+  "market": {
+    "candle_seconds": 5,
+    "candle_close_grace_seconds": 0.2
+  },
+  "signals": {
+    "trades_per_signal": 5,
+    "signal_expiry": "15S",
+    "allow_parallel_strategy_signals": true
+  },
+  "debug": {
+    "debug_reason_logging": true
+  },
+  "trend": {
+    "trend_swing_left_bars": 12,
+    "trend_swing_right_bars": 3
+  },
+  "support_resistance": {
+    "sr_enabled": true,
+    "sr_swing_left_bars": 6,
+    "sr_swing_right_bars": 3
+  },
+  "executor": {
+    "executor_skip_asset_if_cached": true,
+    "executor_ignore_asset_switching": false,
+    "executor_invert_click_side": false,
+    "executor_skip_expiry_if_cached": true,
+    "executor_post_action_delay_seconds": 0.03,
+    "executor_ui_stabilize_delay_seconds": 0.05,
+    "executor_retry_backoff_seconds": 0.1,
+    "executor_max_signal_age_seconds": 2.0,
+    "executor_max_signal_age_minimum_seconds": 0.25,
+    "executor_max_signal_age_expiry_floor_seconds": 0.35,
+    "executor_max_signal_age_expiry_fraction": 0.75,
+    "executor_max_execution_attempts": 2,
+    "executor_queue_max_pending_trades": 32,
+    "executor_queue_max_pending_trades_minimum": 5,
+    "executor_queue_get_timeout_seconds": 0.25,
+    "executor_worker_join_timeout_seconds": 2.0,
+    "executor_page_reset_delay_seconds": 0.1,
+    "executor_devtools_host": "127.0.0.1",
+    "executor_devtools_port": 9222,
+    "executor_http_timeout_seconds": 3.0,
+    "executor_ws_timeout_seconds": 10.0
+  },
+  "risk": {
+    "trade_amount_mode": "keep_current",
+    "fixed_trade_amount": 1.0,
+    "balance_percent_per_trade": 1.0,
+    "amount_decimals": 2
+  },
+  "execution": {
+    "execution_enabled": true,
+    "executor_mode": "demo",
+    "executor_dry_run": false
+  }
+}
