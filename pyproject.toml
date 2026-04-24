@@ -1,0 +1,32 @@
+[project]
+name = "moneyglitch"
+version = "0.1.0"
+description = "Runtime bot tooling and dependency metadata for MoneyGlitch."
+requires-python = ">=3.10"
+dependencies = [
+  "websocket-client>=1.8,<2.0",
+]
+
+[dependency-groups]
+dev = [
+  "ruff>=0.15,<1.0",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+exclude = [
+  ".git",
+  ".ruff_cache",
+  ".venv",
+  "__pycache__",
+  "runtime_data",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
