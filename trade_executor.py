@@ -11,47 +11,11 @@ from typing import Any, Callable, Optional
 
 import websocket
 
-from param_manager import PARAM_MANAGER
+from config import get_config_bool, get_config_value
 
 
 # =============================================================================
-# CONFIG
-# =============================================================================
-
-DEVTOOLS_HOST = "127.0.0.1"
-DEVTOOLS_PORT = 9222
-DEVTOOLS_JSON_URL = f"http://{DEVTOOLS_HOST}:{DEVTOOLS_PORT}/json"
-
-HTTP_TIMEOUT_SECONDS = 3.0
-WS_TIMEOUT_SECONDS = 10.0
-
-DEFAULT_MODE = "demo"  # "demo" or "live"
-POST_ACTION_DELAY_SECONDS = 0.20
-
-# Amount behavior:
-#   "keep_current"     -> leave whatever PO currently has in the amount box
-#   "fixed"            -> force a fixed dollar amount
-#   "balance_percent"  -> compute amount from visible account balance
-TRADE_AMOUNT_MODE = "keep_current"
-FIXED_TRADE_AMOUNT = 1.00
-BALANCE_PERCENT_PER_TRADE = 1.0
-AMOUNT_DECIMALS = 2
-
-# Worker / retry hardening
-QUEUE_MAX_PENDING_TRADES = 32
-QUEUE_GET_TIMEOUT_SECONDS = 0.25
-MAX_SIGNAL_AGE_SECONDS = 4.0
-MAX_EXECUTION_ATTEMPTS = 2
-RETRY_BACKOFF_SECONDS = 0.35
-UI_STABILIZE_DELAY_SECONDS = 0.08
-LOG_WORKER_RESULTS = True
-SKIP_ASSET_IF_CACHED = True
-IGNORE_ASSET_SWITCHING = False
-SKIP_EXPIRY_IF_CACHED = True
-
-
-# =============================================================================
-# HELPERS
+# TRANSPORT
 # =============================================================================
 
 def detect_po_mode(url: str) -> str:
@@ -73,72 +37,144 @@ def normalize_ui_text(value: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", (value or "").upper())
 
 
-def get_executor_param(name: str, default: Any) -> Any:
-    params = PARAM_MANAGER.get()
-    return getattr(params, name, default)
+def executor_devtools_host() -> str:
+    host = str(get_config_value("executor_devtools_host") or "").strip()
+    return host or "127.0.0.1"
+
+
+def executor_devtools_port() -> int:
+    return max(1, int(get_config_value("executor_devtools_port")))
+
+
+def executor_devtools_json_url() -> str:
+    return f"http://{executor_devtools_host()}:{executor_devtools_port()}/json"
+
+
+def executor_http_timeout_seconds() -> float:
+    return max(0.0, float(get_config_value("executor_http_timeout_seconds")))
+
+
+def executor_ws_timeout_seconds() -> float:
+    return max(0.0, float(get_config_value("executor_ws_timeout_seconds")))
+
+
+def executor_queue_get_timeout_seconds() -> float:
+    return max(0.0, float(get_config_value("executor_queue_get_timeout_seconds")))
+
+
+def executor_invert_click_side_enabled() -> bool:
+    return get_config_bool("executor_invert_click_side")
 
 
 def normalize_expiry_label(value: str) -> str:
     raw = (value or "").strip().upper().replace(" ", "")
     mapping = {
         "3S": "3S",
+        "3SEC": "3S",
+        "3SECS": "3S",
+        "3SECOND": "3S",
+        "3SECONDS": "3S",
         "00:03": "3S",
         "0:03": "3S",
         "00:00:03": "3S",
         "S3": "3S",
         "4S": "4S",
+        "4SEC": "4S",
+        "4SECS": "4S",
+        "4SECOND": "4S",
+        "4SECONDS": "4S",
         "00:04": "4S",
         "0:04": "4S",
         "00:00:04": "4S",
         "S4": "4S",
         "5S": "5S",
+        "5SEC": "5S",
+        "5SECS": "5S",
+        "5SECOND": "5S",
+        "5SECONDS": "5S",
         "00:05": "5S",
         "0:05": "5S",
         "00:00:05": "5S",
         "S5": "5S",
         "6S": "6S",
+        "6SEC": "6S",
+        "6SECS": "6S",
+        "6SECOND": "6S",
+        "6SECONDS": "6S",
         "00:06": "6S",
         "0:06": "6S",
         "00:00:06": "6S",
         "S6": "6S",
         "7S": "7S",
+        "7SEC": "7S",
+        "7SECS": "7S",
+        "7SECOND": "7S",
+        "7SECONDS": "7S",
         "00:07": "7S",
         "0:07": "7S",
         "00:00:07": "7S",
         "S7": "7S",
         "8S": "8S",
+        "8SEC": "8S",
+        "8SECS": "8S",
+        "8SECOND": "8S",
+        "8SECONDS": "8S",
         "00:08": "8S",
         "0:08": "8S",
         "00:00:08": "8S",
         "S8": "8S",
         "15S": "15S",
+        "15SEC": "15S",
+        "15SECS": "15S",
+        "15SECOND": "15S",
+        "15SECONDS": "15S",
         "00:15": "15S",
         "0:15": "15S",
         "00:00:15": "15S",
         "S15": "15S",
         "30S": "30S",
+        "30SEC": "30S",
+        "30SECS": "30S",
+        "30SECOND": "30S",
+        "30SECONDS": "30S",
         "00:30": "30S",
         "0:30": "30S",
         "00:00:30": "30S",
         "S30": "30S",
         "1M": "1M",
+        "1MIN": "1M",
+        "1MINS": "1M",
+        "1MINUTE": "1M",
+        "1MINUTES": "1M",
         "01:00": "1M",
         "1:00": "1M",
         "00:01:00": "1M",
         "60S": "1M",
         "M1": "1M",
         "2M": "2M",
+        "2MIN": "2M",
+        "2MINS": "2M",
+        "2MINUTE": "2M",
+        "2MINUTES": "2M",
         "02:00": "2M",
         "2:00": "2M",
         "00:02:00": "2M",
         "120S": "2M",
         "M2": "2M",
         "3M": "3M",
+        "3MIN": "3M",
+        "3MINS": "3M",
+        "3MINUTE": "3M",
+        "3MINUTES": "3M",
         "03:00": "3M",
         "3:00": "3M",
         "00:03:00": "3M",
         "M3": "3M",
         "5M": "5M",
+        "5MIN": "5M",
+        "5MINS": "5M",
+        "5MINUTE": "5M",
+        "5MINUTES": "5M",
         "05:00": "5M",
         "5:00": "5M",
         "00:05:00": "5M",
@@ -164,7 +200,7 @@ def normalize_expiry_label(value: str) -> str:
 
 
 def format_trade_amount(value: float) -> str:
-    decimals = max(0, int(get_executor_param("amount_decimals", AMOUNT_DECIMALS)))
+    decimals = max(0, int(get_config_value("amount_decimals")))
     rounded = round(float(value), decimals)
     return f"{rounded:.{decimals}f}"
 
@@ -206,6 +242,7 @@ def signal_to_dict(signal: Any) -> dict[str, Any]:
         "nearest_support_price",
         "nearest_resistance_price",
         "flags",
+        "debug_context",
     ):
         if hasattr(signal, field):
             payload[field] = getattr(signal, field)
@@ -262,15 +299,15 @@ def build_asset_query_variants(asset: str) -> list[str]:
 
 
 def trade_amount_mode() -> str:
-    return str(get_executor_param("trade_amount_mode", TRADE_AMOUNT_MODE)).strip().lower()
+    return str(get_config_value("trade_amount_mode") or "keep_current").strip().lower()
 
 
 def fixed_trade_amount() -> float:
-    return max(0.0, float(get_executor_param("fixed_trade_amount", FIXED_TRADE_AMOUNT)))
+    return max(0.0, float(get_config_value("fixed_trade_amount")))
 
 
 def balance_percent_per_trade() -> float:
-    return max(0.0, float(get_executor_param("balance_percent_per_trade", BALANCE_PERCENT_PER_TRADE)))
+    return max(0.0, float(get_config_value("balance_percent_per_trade")))
 
 
 def expiry_to_seconds(expiry: str) -> Optional[float]:
@@ -311,8 +348,8 @@ class TradeTask:
 # =============================================================================
 
 class DevToolsPageClient:
-    def __init__(self, mode: str = DEFAULT_MODE) -> None:
-        self.mode = (mode or DEFAULT_MODE).lower()
+    def __init__(self, mode: Optional[str] = None) -> None:
+        self.mode = (mode or str(get_config_value("executor_mode"))).lower()
         self.ws: Optional[websocket.WebSocket] = None
         self.ws_url: Optional[str] = None
         self.target_url: str = ""
@@ -325,11 +362,11 @@ class DevToolsPageClient:
 
     def _fetch_targets(self) -> list[dict[str, Any]]:
         request = urllib.request.Request(
-            DEVTOOLS_JSON_URL,
+            executor_devtools_json_url(),
             headers={"User-Agent": "Mozilla/5.0"},
             method="GET",
         )
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=executor_http_timeout_seconds()) as response:
             payload = response.read().decode("utf-8", errors="replace")
             parsed = json.loads(payload)
             return parsed if isinstance(parsed, list) else []
@@ -375,7 +412,7 @@ class DevToolsPageClient:
         try:
             targets = self._fetch_targets()
         except urllib.error.URLError as exc:
-            raise RuntimeError(f"Could not reach DevTools at {DEVTOOLS_JSON_URL}: {exc}") from exc
+            raise RuntimeError(f"Could not reach DevTools at {executor_devtools_json_url()}: {exc}") from exc
 
         target = self._choose_target(targets)
         if not target:
@@ -384,7 +421,7 @@ class DevToolsPageClient:
         self.ws_url = str(target["webSocketDebuggerUrl"])
         self.target_url = str(target.get("url", "") or "")
         self.target_title = str(target.get("title", "") or "")
-        self.ws = websocket.create_connection(self.ws_url, timeout=WS_TIMEOUT_SECONDS)
+        self.ws = websocket.create_connection(self.ws_url, timeout=executor_ws_timeout_seconds())
 
         self.send_command("Runtime.enable")
         self.send_command("Page.enable")
@@ -451,11 +488,11 @@ class DevToolsPageClient:
 class TradeExecutor:
     def __init__(
         self,
-        mode: str = DEFAULT_MODE,
+        mode: Optional[str] = None,
         dry_run: bool = False,
         result_callback: Optional[Callable[[dict[str, Any], dict[str, Any]], None]] = None,
     ) -> None:
-        self.mode = (mode or DEFAULT_MODE).lower()
+        self.mode = (mode or str(get_config_value("executor_mode"))).lower()
         self.dry_run = dry_run
         self.page = DevToolsPageClient(mode=self.mode)
         self._active_asset: Optional[str] = None
@@ -463,7 +500,10 @@ class TradeExecutor:
         self._result_callback = result_callback
 
         self._page_lock = threading.RLock()
-        queue_max = max(1, int(get_executor_param("executor_queue_max_pending_trades", QUEUE_MAX_PENDING_TRADES)))
+        queue_max = max(
+            self._int_param("executor_queue_max_pending_trades_minimum"),
+            self._int_param("executor_queue_max_pending_trades"),
+        )
         self._task_queue: queue.Queue[Optional[TradeTask]] = queue.Queue(maxsize=queue_max)
         self._stop_event = threading.Event()
         self._job_counter = 0
@@ -477,21 +517,6 @@ class TradeExecutor:
     def _next_job_id(self) -> int:
         self._job_counter += 1
         return self._job_counter
-
-    def _log_worker_result(self, result: dict[str, Any]) -> None:
-        if not self._bool_param("executor_log_worker_results", LOG_WORKER_RESULTS):
-            return
-        status = "OK" if result.get("ok") else "FAIL"
-        asset = result.get("asset", "-")
-        side = result.get("side", "-")
-        expiry = result.get("expiry", "-")
-        queue_age = result.get("queue_age_seconds", "-")
-        stage = result.get("stage", "done")
-        reason = result.get("reason", result.get("side_result", {}).get("reason", "completed"))
-        print(
-            f"[EXECUTOR] {status} | job={result.get('job_id', '-')} | {side} {asset} | "
-            f"expiry={expiry} | age={queue_age}s | stage={stage} | reason={reason}"
-        )
 
     def _emit_worker_result(self, result: dict[str, Any], signal: dict[str, Any]) -> None:
         if self._result_callback is None:
@@ -514,7 +539,7 @@ class TradeExecutor:
             pass
 
         if self._worker.is_alive():
-            self._worker.join(timeout=2.0)
+            self._worker.join(timeout=max(0.0, self._float_param("executor_worker_join_timeout_seconds")))
 
         with self._page_lock:
             self._active_asset = None
@@ -526,57 +551,54 @@ class TradeExecutor:
             self.page.connect()
             return self.page.evaluate(expression, await_promise=await_promise)
 
-    def healthcheck(self) -> dict[str, Any]:
-        info = self.connect()
-        return {
-            "ok": True,
-            "executor_mode": self.mode,
-            "dry_run": self._dry_run_enabled(),
-            "page": info,
-        }
+    def _bool_param(self, name: str) -> bool:
+        return get_config_bool(name)
 
-    def _bool_param(self, name: str, default: bool) -> bool:
-        value = get_executor_param(name, default)
-        if isinstance(value, str):
-            return value.strip().lower() in {"1", "true", "yes", "on"}
-        return bool(value)
+    def _float_param(self, name: str) -> float:
+        return float(get_config_value(name))
 
-    def _float_param(self, name: str, default: float) -> float:
-        return float(get_executor_param(name, default))
-
-    def _int_param(self, name: str, default: int) -> int:
-        return int(get_executor_param(name, default))
+    def _int_param(self, name: str) -> int:
+        return int(get_config_value(name))
 
     def _dry_run_enabled(self) -> bool:
-        return self.dry_run or self._bool_param("executor_dry_run", self.dry_run)
+        return self.dry_run or self._bool_param("executor_dry_run")
 
     def _skip_asset_if_cached(self) -> bool:
-        return self._bool_param("executor_skip_asset_if_cached", SKIP_ASSET_IF_CACHED)
+        return self._bool_param("executor_skip_asset_if_cached")
 
     def _ignore_asset_switching(self) -> bool:
-        return self._bool_param("executor_ignore_asset_switching", IGNORE_ASSET_SWITCHING)
+        return self._bool_param("executor_ignore_asset_switching")
 
     def _skip_expiry_if_cached(self) -> bool:
-        return self._bool_param("executor_skip_expiry_if_cached", SKIP_EXPIRY_IF_CACHED)
+        return self._bool_param("executor_skip_expiry_if_cached")
 
     def _post_action_delay_seconds(self) -> float:
-        return max(0.0, self._float_param("executor_post_action_delay_seconds", POST_ACTION_DELAY_SECONDS))
+        return max(0.0, self._float_param("executor_post_action_delay_seconds"))
 
     def _retry_backoff_seconds(self) -> float:
-        return max(0.0, self._float_param("executor_retry_backoff_seconds", RETRY_BACKOFF_SECONDS))
+        return max(0.0, self._float_param("executor_retry_backoff_seconds"))
 
     def _ui_stabilize_delay_seconds(self) -> float:
-        return max(0.0, self._float_param("executor_ui_stabilize_delay_seconds", UI_STABILIZE_DELAY_SECONDS))
+        return max(0.0, self._float_param("executor_ui_stabilize_delay_seconds"))
 
     def _max_execution_attempts(self) -> int:
-        return max(1, self._int_param("executor_max_execution_attempts", MAX_EXECUTION_ATTEMPTS))
+        return max(1, self._int_param("executor_max_execution_attempts"))
 
     def _max_signal_age_seconds(self, expiry: str) -> float:
-        configured = max(0.25, self._float_param("executor_max_signal_age_seconds", MAX_SIGNAL_AGE_SECONDS))
+        configured = max(
+            max(0.0, self._float_param("executor_max_signal_age_minimum_seconds")),
+            self._float_param("executor_max_signal_age_seconds"),
+        )
         expiry_seconds = expiry_to_seconds(expiry)
         if expiry_seconds is None:
             return configured
-        return min(configured, max(0.35, expiry_seconds * 0.75))
+        return min(
+            configured,
+            max(
+                max(0.0, self._float_param("executor_max_signal_age_expiry_floor_seconds")),
+                expiry_seconds * max(0.0, self._float_param("executor_max_signal_age_expiry_fraction")),
+            ),
+        )
 
     def _asset_matches(self, left: Optional[str], right: Optional[str]) -> bool:
         if not left or not right:
@@ -606,33 +628,151 @@ class TradeExecutor:
             "current": self._active_expiry,
         }
 
+    def _open_expiry_modal_and_read_labels(self) -> dict[str, Any]:
+        js = """
+(async () => {
+    const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+    const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+    const visible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        return style &&
+               style.visibility !== 'hidden' &&
+               style.display !== 'none' &&
+               Number(style.opacity || 1) !== 0 &&
+               rect.width > 0 &&
+               rect.height > 0;
+    };
+
+    const opener =
+        document.querySelector('.block--expiration-inputs .control__value[data-toggle-dropdown="true"]') ||
+        document.querySelector('#put-call-buttons-chart-1 .block--expiration-inputs .value__val') ||
+        document.querySelector('.block--expiration-inputs .control__value') ||
+        document.querySelector('.block--expiration-inputs');
+
+    const current = clean(opener?.innerText || opener?.textContent || '');
+    if (!opener || !visible(opener)) {
+        return { ok: false, reason: 'expiry_opener_not_found', current };
+    }
+
+    const modalSelector = '.drop-down-modal.trading-panel-modal.expiration-inputs-list-modal';
+    const modalOpen = () => {
+        const modal = document.querySelector(modalSelector);
+        return !!modal && visible(modal);
+    };
+
+    opener.setAttribute('data-toggle-dropdown', 'true');
+    opener.click();
+
+    const waitUntil = Date.now() + 1500;
+    while (!modalOpen() && Date.now() < waitUntil) {
+        await sleep(50);
+    }
+
+    const modal = document.querySelector(modalSelector);
+    if (!modal || !visible(modal)) {
+        return { ok: false, reason: 'expiry_modal_not_open', current };
+    }
+
+    const labels = Array.from(
+        modal.querySelectorAll('.dops__timeframes-item, .expiration-inputs-list__item, .rw, [role="option"]')
+    )
+        .filter(visible)
+        .map(el => clean(el.innerText || el.textContent || ''))
+        .filter(Boolean);
+
+    opener.click();
+
+    return { ok: true, current, labels };
+})()
+"""
+        with self._page_lock:
+            self.page.connect()
+            result = self.page.evaluate(js)
+        return result if isinstance(result, dict) else {"ok": False, "reason": "bad_expiry_labels_result"}
+
+    def _resolve_supported_expiry(
+        self,
+        requested_expiry: str,
+    ) -> dict[str, Any]:
+        requested = normalize_expiry_label(requested_expiry)
+        labels_result = self._open_expiry_modal_and_read_labels()
+        if not labels_result.get("ok"):
+            return {
+                "ok": False,
+                "requested": requested,
+                "resolved": requested,
+                "reason": str(labels_result.get("reason", "expiry_labels_unavailable") or "expiry_labels_unavailable"),
+                "current": labels_result.get("current"),
+                "available": [],
+            }
+
+        available_labels: list[str] = []
+        seen: set[str] = set()
+        for raw_label in labels_result.get("labels", []):
+            normalized = normalize_expiry_label(str(raw_label))
+            if expiry_to_seconds(normalized) is None:
+                continue
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            available_labels.append(normalized)
+
+        requested_seconds = expiry_to_seconds(requested)
+        resolved = requested
+        resolution_reason = "requested_expiry_supported"
+
+        if available_labels and requested not in seen:
+            if requested_seconds is not None:
+                longer = [
+                    label for label in available_labels
+                    if (expiry_to_seconds(label) or -1.0) >= requested_seconds
+                ]
+                if longer:
+                    resolved = min(longer, key=lambda label: expiry_to_seconds(label) or float("inf"))
+                else:
+                    resolved = max(available_labels, key=lambda label: expiry_to_seconds(label) or -1.0)
+            else:
+                resolved = available_labels[0]
+            resolution_reason = "requested_expiry_unavailable"
+
+        return {
+            "ok": True,
+            "requested": requested,
+            "resolved": resolved,
+            "reason": resolution_reason,
+            "current": labels_result.get("current"),
+            "available": available_labels,
+        }
+
     def _labels_for_expiry(self, expiry: str) -> list[str]:
         normalized = normalize_expiry_label(expiry)
 
         if normalized == "3S":
-            return ["S3", "3S", "00:00:03", "00:03", "0:03"]
+            return ["S3", "3S", "3SEC", "3SECS", "3SECOND", "3SECONDS", "00:00:03", "00:03", "0:03"]
         if normalized == "4S":
-            return ["S4", "4S", "00:00:04", "00:04", "0:04"]
+            return ["S4", "4S", "4SEC", "4SECS", "4SECOND", "4SECONDS", "00:00:04", "00:04", "0:04"]
         if normalized == "5S":
-            return ["S5", "5S", "00:00:05", "00:05", "0:05"]
+            return ["S5", "5S", "5SEC", "5SECS", "5SECOND", "5SECONDS", "00:00:05", "00:05", "0:05"]
         if normalized == "6S":
-            return ["S6", "6S", "00:00:06", "00:06", "0:06"]
+            return ["S6", "6S", "6SEC", "6SECS", "6SECOND", "6SECONDS", "00:00:06", "00:06", "0:06"]
         if normalized == "7S":
-            return ["S7", "7S", "00:00:07", "00:07", "0:07"]
+            return ["S7", "7S", "7SEC", "7SECS", "7SECOND", "7SECONDS", "00:00:07", "00:07", "0:07"]
         if normalized == "8S":
-            return ["S8", "8S", "00:00:08", "00:08", "0:08"]
+            return ["S8", "8S", "8SEC", "8SECS", "8SECOND", "8SECONDS", "00:00:08", "00:08", "0:08"]
         if normalized == "15S":
-            return ["S15", "15S", "00:00:15", "00:15", "0:15"]
+            return ["S15", "15S", "15SEC", "15SECS", "15SECOND", "15SECONDS", "00:00:15", "00:15", "0:15"]
         if normalized == "30S":
-            return ["S30", "30S", "00:00:30", "00:30", "0:30"]
+            return ["S30", "30S", "30SEC", "30SECS", "30SECOND", "30SECONDS", "00:00:30", "00:30", "0:30"]
         if normalized == "1M":
-            return ["M1", "1M", "00:01:00", "01:00", "1:00"]
+            return ["M1", "1M", "1MIN", "1MINS", "1MINUTE", "1MINUTES", "00:01:00", "01:00", "1:00"]
         if normalized == "2M":
-            return ["M2", "2M", "00:02:00", "02:00", "2:00"]
+            return ["M2", "2M", "2MIN", "2MINS", "2MINUTE", "2MINUTES", "00:02:00", "02:00", "2:00"]
         if normalized == "3M":
-            return ["M3", "3M", "00:03:00", "03:00", "3:00"]
+            return ["M3", "3M", "3MIN", "3MINS", "3MINUTE", "3MINUTES", "00:03:00", "03:00", "3:00"]
         if normalized == "5M":
-            return ["M5", "5M", "00:05:00", "05:00", "5:00"]
+            return ["M5", "5M", "5MIN", "5MINS", "5MINUTE", "5MINUTES", "00:05:00", "05:00", "5:00"]
         if normalized == "15M":
             return ["M15", "15M", "00:15:00", "15:00"]
         if normalized == "30M":
@@ -1169,16 +1309,33 @@ class TradeExecutor:
     }
 
     const rows = Array.from(
-        modal.querySelectorAll('.dops__timeframes-item, .expiration-inputs-list__item, .rw, button, a, div, span')
+        modal.querySelectorAll('.dops__timeframes-item, .expiration-inputs-list__item, .rw, [role="option"], button')
     )
         .filter(visible)
         .map(el => {
             const rawText = clean(el.innerText || el.textContent || '');
             const normalized = norm(rawText);
+            const pieces = rawText
+                .split(/[^A-Za-z0-9:]+/)
+                .map(part => norm(part))
+                .filter(Boolean);
+            const exactVariants = new Set([normalized, ...pieces]);
+            for (let index = 0; index < pieces.length - 1; index += 1) {
+                exactVariants.add(pieces[index] + pieces[index + 1]);
+            }
+            for (let index = 0; index < pieces.length - 2; index += 1) {
+                exactVariants.add(pieces[index] + pieces[index + 1] + pieces[index + 2]);
+            }
             let score = 0;
-            if (labelSet.has(normalized)) score += 100;
-            for (const label of labelSet) {
-                if (normalized.includes(label) || label.includes(normalized)) score += 20;
+            if (labelSet.has(normalized)) {
+                score = 200;
+            } else {
+                for (const variant of exactVariants) {
+                    if (labelSet.has(variant)) {
+                        score = 100;
+                        break;
+                    }
+                }
             }
             return { el, rawText, normalized, score };
         })
@@ -1187,9 +1344,10 @@ class TradeExecutor:
 
     const match = rows[0] || null;
     if (!match || !clickEl(match.el)) {
-        const preview = Array.from(modal.querySelectorAll('*'))
+        const preview = Array.from(
+            modal.querySelectorAll('.dops__timeframes-item, .expiration-inputs-list__item, .rw, [role="option"], button')
+        )
             .filter(visible)
-            .slice(0, 30)
             .map(el => clean(el.innerText || el.textContent || ''))
             .filter(Boolean);
 
@@ -1199,6 +1357,7 @@ class TradeExecutor:
             expiry: labels[0],
             reason: 'expiry_not_found',
             preview,
+            message: preview.join(' / '),
             current: currentValueText()
         };
     }
@@ -1219,12 +1378,13 @@ class TradeExecutor:
     }
 
     return {
-        ok: true,
-        changed: true,
+        ok: false,
+        changed: false,
         expiry: labels[0],
-        reason: 'clicked_expiry_unverified',
+        reason: 'expiry_verify_failed',
         current: currentValueText(),
-        selected_text: match.rawText
+        selected_text: match.rawText,
+        message: 'clicked=' + match.rawText + ', current=' + currentValueText()
     };
 })()
 """
@@ -1376,17 +1536,25 @@ class TradeExecutor:
         if side_normalized not in ("BUY", "SELL"):
             return {"ok": False, "reason": f"invalid_side:{side}"}
 
-        exact_selector = "a.btn.btn-call" if side_normalized == "BUY" else "a.btn.btn-put"
+        requested_side = side_normalized
+        if executor_invert_click_side_enabled():
+            mapped_side = "SELL" if requested_side == "BUY" else "BUY"
+        else:
+            mapped_side = requested_side
+        mapping_mode = "inverted" if mapped_side != requested_side else "normal"
+        exact_selector = "a.btn.btn-call" if mapped_side == "BUY" else "a.btn.btn-put"
         wanted_tokens = {
             "BUY": ["BUY", "CALL", "UP", "HIGH"],
             "SELL": ["SELL", "PUT", "DOWN", "LOW"],
-        }[side_normalized]
+        }[mapped_side]
 
         js_template = """
 (async () => {
     const exactSelector = __EXACT_SELECTOR__;
     const wanted = __WANTED__;
-    const side = __SIDE__;
+    const requestedSide = __REQUESTED_SIDE__;
+    const mappedSide = __MAPPED_SIDE__;
+    const mappingMode = __MAPPING_MODE__;
     const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
     const visible = (el) => {
@@ -1420,7 +1588,9 @@ class TradeExecutor:
         await sleep(250);
         return {
             ok: true,
-            side,
+            requested_side: requestedSide,
+            mapped_side: mappedSide,
+            mapping_mode: mappingMode,
             reason: 'clicked_exact_trade_button',
             selector: exactSelector,
             matched_text: textOf(exact)
@@ -1460,7 +1630,13 @@ class TradeExecutor:
 
     const best = scored[0];
     if (!best) {
-        return { ok: false, side, reason: 'trade_button_not_found' };
+        return {
+            ok: false,
+            requested_side: requestedSide,
+            mapped_side: mappedSide,
+            mapping_mode: mappingMode,
+            reason: 'trade_button_not_found'
+        };
     }
 
     clickEl(best.el);
@@ -1468,7 +1644,9 @@ class TradeExecutor:
 
     return {
         ok: true,
-        side,
+        requested_side: requestedSide,
+        mapped_side: mappedSide,
+        mapping_mode: mappingMode,
         reason: 'clicked_trade_button',
         matched_text: best.txt,
         matched_meta: best.meta
@@ -1479,7 +1657,9 @@ class TradeExecutor:
             js_template
             .replace("__EXACT_SELECTOR__", json.dumps(exact_selector))
             .replace("__WANTED__", json.dumps(wanted_tokens))
-            .replace("__SIDE__", json.dumps(side_normalized))
+            .replace("__REQUESTED_SIDE__", json.dumps(requested_side))
+            .replace("__MAPPED_SIDE__", json.dumps(mapped_side))
+            .replace("__MAPPING_MODE__", json.dumps(mapping_mode))
         )
 
         with self._page_lock:
@@ -1522,7 +1702,7 @@ class TradeExecutor:
             self._active_asset = None
             self._active_expiry = None
             self.page.close()
-            time.sleep(min(0.10, self._post_action_delay_seconds()))
+            time.sleep(max(0.0, self._float_param("executor_page_reset_delay_seconds")))
             self.page.connect(force_reconnect=True)
 
     def _sleep_after_change(self, changed: bool) -> None:
@@ -1535,7 +1715,8 @@ class TradeExecutor:
     def _execute_trade_now(self, payload: dict[str, Any]) -> dict[str, Any]:
         asset = payload["asset"]
         side = payload["side"]
-        expiry = payload["expiry"]
+        requested_expiry = str(payload["expiry"])
+        expiry = requested_expiry
 
         with self._page_lock:
             self.page.connect()
@@ -1569,21 +1750,67 @@ class TradeExecutor:
                 self._sleep_after_change(True)
                 self.stabilize_ui()
 
-            if self._skip_expiry_if_cached() and self._expiry_matches(self._active_expiry, expiry):
-                expiry_result = self._cached_expiry_result(expiry, "cached_active_expiry")
-            else:
-                current_expiry = self.read_current_expiry()
-                if current_expiry.get("ok") and current_expiry.get("expiry"):
-                    self._active_expiry = str(current_expiry["expiry"])
+            current_expiry = self.read_current_expiry()
+            current_expiry_value: Optional[str] = None
+            if current_expiry.get("ok") and current_expiry.get("expiry"):
+                current_expiry_value = str(current_expiry["expiry"])
+                self._active_expiry = current_expiry_value
 
-                if self._expiry_matches(self._active_expiry, expiry):
-                    expiry_result = self._cached_expiry_result(expiry, "page_expiry_already_set")
-                else:
-                    expiry_result = self.ensure_expiry(expiry)
+            expiry_resolution = {
+                "ok": True,
+                "requested": normalize_expiry_label(requested_expiry),
+                "resolved": normalize_expiry_label(requested_expiry),
+                "reason": "requested_expiry_supported",
+                "current": current_expiry_value,
+                "available": [],
+            }
+            if not self._expiry_matches(current_expiry_value, requested_expiry):
+                expiry_resolution = self._resolve_supported_expiry(requested_expiry)
+                if not expiry_resolution.get("ok"):
+                    return {"ok": False, "stage": "expiry", **expiry_resolution}
+                expiry = str(expiry_resolution.get("resolved", requested_expiry) or requested_expiry)
+                if not self._expiry_matches(expiry, requested_expiry):
+                    available = "/".join(expiry_resolution.get("available", []))
+                    return {
+                        "ok": False,
+                        "stage": "expiry",
+                        "requested_expiry": normalize_expiry_label(requested_expiry),
+                        "resolved_expiry": normalize_expiry_label(expiry),
+                        "reason": "requested_expiry_unavailable",
+                        "current": current_expiry_value,
+                        "available": expiry_resolution.get("available", []),
+                        "message": (
+                            f"requested={normalize_expiry_label(requested_expiry)}, "
+                            f"resolved={normalize_expiry_label(expiry)}, "
+                            f"available={available}"
+                        ),
+                    }
+
+            if self._expiry_matches(current_expiry_value, expiry):
+                cache_reason = (
+                    "cached_active_expiry_verified"
+                    if self._skip_expiry_if_cached() and self._expiry_matches(self._active_expiry, expiry)
+                    else "page_expiry_already_set"
+                )
+                expiry_result = self._cached_expiry_result(expiry, cache_reason)
+                expiry_result["current"] = current_expiry_value
+            else:
+                expiry_result = self.ensure_expiry(expiry)
             if not expiry_result.get("ok"):
+                expiry_result["requested_expiry"] = normalize_expiry_label(requested_expiry)
+                expiry_result["resolved_expiry"] = normalize_expiry_label(expiry)
                 return {"ok": False, "stage": "expiry", **expiry_result}
             if expiry_result.get("ok"):
-                self._active_expiry = expiry
+                self._active_expiry = str(expiry_result.get("current", "") or expiry)
+            expiry_result["requested_expiry"] = normalize_expiry_label(requested_expiry)
+            expiry_result["resolved_expiry"] = normalize_expiry_label(expiry)
+            if expiry_resolution.get("reason") == "requested_expiry_unavailable":
+                available = "/".join(expiry_resolution.get("available", []))
+                expiry_result["message"] = (
+                    f"requested={expiry_resolution.get('requested')}, "
+                    f"used={expiry_resolution.get('resolved')}, "
+                    f"available={available}"
+                )
             if expiry_result.get("changed"):
                 self._sleep_after_change(True)
                 self.stabilize_ui()
@@ -1645,9 +1872,11 @@ class TradeExecutor:
                 }
 
             if last_result.get("ok"):
+                executed_at_ts = time.time()
                 last_result["job_id"] = task.job_id
                 last_result["attempt"] = attempt
-                last_result["queue_age_seconds"] = round(time.time() - task.enqueued_at, 3)
+                last_result["executed_at_ts"] = executed_at_ts
+                last_result["queue_age_seconds"] = round(executed_at_ts - task.enqueued_at, 3)
                 return last_result
 
             if attempt < max_attempts:
@@ -1662,7 +1891,7 @@ class TradeExecutor:
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                task = self._task_queue.get(timeout=QUEUE_GET_TIMEOUT_SECONDS)
+                task = self._task_queue.get(timeout=executor_queue_get_timeout_seconds())
             except queue.Empty:
                 continue
 
@@ -1672,7 +1901,6 @@ class TradeExecutor:
 
             try:
                 result = self._execute_task(task)
-                self._log_worker_result(result)
                 self._emit_worker_result(result, task.signal)
             finally:
                 self._task_queue.task_done()

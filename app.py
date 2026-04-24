@@ -6,20 +6,20 @@ import math
 import msvcrt
 import os
 import socket
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import websocket
 
-from param_manager import PARAM_MANAGER
-from runtime_store import RuntimeStore
-from signal_router import route_trade_signal
+from config import CONFIG_STORE, get_config_bool, get_config_value
 from sr_engine import SREngine
-from trade_executor import TradeExecutor
+from trade_executor import TradeExecutor, expiry_to_seconds
+from trend_engine import TrendEngine
 
 
 # =============================================================================
@@ -36,6 +36,7 @@ PING_INTERVAL_SECONDS = 20
 PING_TIMEOUT_SECONDS = 10
 
 CONTROL_EVENT_PREVIEW_CHARS = 200
+STATUS_PRINT_INTERVAL_SECONDS = 0.35
 
 TARGET_SOCKET_HINTS = (
     "socket.io",
@@ -64,6 +65,34 @@ MARKET_SOCKET_HINTS = (
     "api-eu",
     "api-us",
 )
+
+CONFIG_EXECUTOR_REBUILD_FIELDS = frozenset({
+    "executor_mode",
+    "executor_queue_max_pending_trades",
+    "executor_queue_max_pending_trades_minimum",
+    "executor_devtools_host",
+    "executor_devtools_port",
+})
+CONFIG_RECONNECT_RECOMMENDED_FIELDS = frozenset({
+    "candle_seconds",
+})
+
+
+def configure_console_output() -> None:
+    if os.name == "nt":
+        try:
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+        except Exception:
+            pass
+
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is None or not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 
 # =============================================================================
@@ -147,6 +176,12 @@ def first_not_none(*values: Any) -> Any:
     return None
 
 
+def normalize_asset_symbol(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip().upper()
+
+
 def item_looks_like_candle(item: Any) -> bool:
     if isinstance(item, dict):
         has_open = "open" in item or "o" in item
@@ -219,102 +254,48 @@ def format_price(value: float, step: float) -> str:
     return f"{float(value):.{step_decimals(step)}f}"
 
 
-def get_params() -> Any:
-    return PARAM_MANAGER.get()
+def get_param(name: str) -> Any:
+    return get_config_value(name)
 
 
-def get_param(name: str, default: Any) -> Any:
-    params = get_params()
-    return getattr(params, name, default)
-
-
-def get_bool_param(name: str, default: bool) -> bool:
-    value = get_param(name, default)
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on"}
-    return bool(value)
+def get_bool_param(name: str) -> bool:
+    return get_config_bool(name)
 
 
 def candle_seconds() -> int:
-    return max(1, int(get_param("candle_seconds", 15)))
+    return max(1, int(get_param("candle_seconds")))
 
 
 def candle_close_grace_seconds() -> float:
-    return max(0.0, float(get_param("candle_close_grace_seconds", 0.20)))
-
-
-def max_candles() -> int:
-    return max(10, int(get_param("max_candles", 2000)))
-
-
-def persisted_candle_limit() -> int:
-    return max(max_candles(), int(get_param("persisted_candle_limit", max_candles())))
-
-
-def status_print_interval_seconds() -> float:
-    return max(0.1, float(get_param("status_print_interval_seconds", 1.0)))
-
-
-def state_flush_interval_seconds() -> float:
-    return max(0.25, float(get_param("state_flush_interval_seconds", 1.0)))
+    return max(0.0, float(get_param("candle_close_grace_seconds")))
 
 
 def trend_swing_left_bars() -> int:
-    return max(1, int(get_param("trend_swing_left_bars", 2)))
+    return max(1, int(get_param("trend_swing_left_bars")))
 
 
 def trend_swing_right_bars() -> int:
-    return max(1, int(get_param("trend_swing_right_bars", 2)))
+    return max(0, int(get_param("trend_swing_right_bars")))
 
 
-def replace_shelf_on_continuation_break() -> bool:
-    return get_bool_param("replace_shelf_on_continuation_break", True)
+def sr_swing_left_bars() -> int:
+    return max(1, int(get_param("sr_swing_left_bars")))
 
 
-def entry_same_setup_cooldown_candles() -> int:
-    return max(1, int(get_param("entry_same_setup_cooldown_candles", 2)))
+def sr_swing_right_bars() -> int:
+    return max(0, int(get_param("sr_swing_right_bars")))
 
 
 def trades_per_signal() -> int:
-    return max(1, min(10, int(get_param("trades_per_signal", 1))))
-
-
-def reverse_trade_side_enabled() -> bool:
-    return get_bool_param("reverse_trade_side", False)
-
-
-def sr_router_log_decisions_enabled() -> bool:
-    return get_bool_param("sr_router_log_decisions", True)
-
-
-def trend_min_leg_points() -> float:
-    return max(0.0, float(get_param("trend_min_leg_points", 0.0)))
-
-
-def trend_max_leg_points() -> float:
-    return max(0.0, float(get_param("trend_max_leg_points", 0.0)))
-
-
-def persist_runtime_state_enabled() -> bool:
-    return get_bool_param("persist_runtime_state", True)
-
-
-def event_log_enabled() -> bool:
-    return get_bool_param("event_log_enabled", True)
+    return max(1, int(get_param("trades_per_signal")))
 
 
 def project_root() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def runtime_state_dir() -> str:
-    configured = str(get_param("runtime_state_dir", "runtime_data") or "runtime_data")
-    if os.path.isabs(configured):
-        return configured
-    return os.path.join(project_root(), configured)
-
-
-RUNTIME_STATE_SCHEMA_VERSION = 2
+def app_lock_path() -> str:
+    return os.path.join(project_root(), "app.lock")
 
 
 class SingleInstanceGuard:
@@ -358,52 +339,6 @@ class SingleInstanceGuard:
             self._handle = None
 
 
-def candle_to_dict(candle: "Candle") -> dict[str, Any]:
-    return {
-        "asset": candle.asset,
-        "start_ts": candle.start_ts,
-        "open": candle.open,
-        "high": candle.high,
-        "low": candle.low,
-        "close": candle.close,
-        "tick_count": candle.tick_count,
-        "synthetic": candle.synthetic,
-    }
-
-
-def candle_from_dict(payload: Any) -> Optional["Candle"]:
-    if not isinstance(payload, dict):
-        return None
-
-    asset = str(payload.get("asset", "") or "").strip()
-    start_ts = to_float(payload.get("start_ts"))
-    open_price = to_float(payload.get("open"))
-    high_price = to_float(payload.get("high"))
-    low_price = to_float(payload.get("low"))
-    close_price = to_float(payload.get("close"))
-
-    if (
-        not asset
-        or start_ts is None
-        or open_price is None
-        or high_price is None
-        or low_price is None
-        or close_price is None
-    ):
-        return None
-
-    return Candle(
-        asset=asset,
-        start_ts=start_ts,
-        open=open_price,
-        high=high_price,
-        low=low_price,
-        close=close_price,
-        tick_count=max(0, int(payload.get("tick_count", 0))),
-        synthetic=bool(payload.get("synthetic", False)),
-    )
-
-
 # =============================================================================
 # DATA MODELS
 # =============================================================================
@@ -431,7 +366,7 @@ class Signal:
     reason: str
     mode: str
     phase: str
-    entry_source: str = "TREND_CONTINUATION"
+    entry_source: str = "TREND"
     route_mode: str = "LEGACY"
     route_reason: str = "trend_signal"
     sr_state: str = "UNKNOWN"
@@ -453,6 +388,7 @@ class Signal:
     nearest_resistance_price: Optional[float] = None
     armed: bool = False
     flags: dict[str, bool] = field(default_factory=dict)
+    debug_context: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -469,16 +405,40 @@ class SignalIntent:
 
 
 @dataclass
-class ArmedSRReversal:
-    signal: Signal
+class PendingTradeAudit:
+    job_id: int
+    asset: str
+    strategy_side: str
+    executed_side: str
+    expiry: str
+    entry_price: float
+    resolve_after_ts: float
+    entry_source: str
+    route_mode: str
+    entry_price_source: str = "signal_close"
+    signal_price: Optional[float] = None
+    executed_at_ts: Optional[float] = None
+    copy_index: int = 1
+    copy_total: int = 1
+    debug_context: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class SignalTrackingDecision:
+    allowed: bool
+    signal_key: str
+    signal_track_key: str
     setup_key: str
+    reason: str = "allowed"
+    elapsed_candles: Optional[int] = None
+    cooldown_candles: Optional[int] = None
 
 
 @dataclass
 class AssetRuntime:
     engine: "CandleEngine"
     trend: "TrendEngine"
-    sr: "SREngine"
+    sr: Optional["SREngine"]
     active_session_id: int = -1
     session_ids_seen: set[int] = field(default_factory=set)
     history_loaded: bool = False
@@ -487,10 +447,7 @@ class AssetRuntime:
     last_signal_setup_key: Optional[str] = None
     last_signal_setup_ts: Optional[float] = None
     last_signal_keys_by_track: dict[str, str] = field(default_factory=dict)
-    last_signal_setup_ts_by_key: dict[str, float] = field(default_factory=dict)
-    last_persist_wall_ts: float = 0.0
-    restored_from_disk: bool = False
-    pending_sr_reversal: Optional[ArmedSRReversal] = None
+    pending_trade_audits: list[PendingTradeAudit] = field(default_factory=list)
 
 
 # =============================================================================
@@ -499,7 +456,7 @@ class AssetRuntime:
 
 class CandleEngine:
     def __init__(self, asset: str) -> None:
-        self.asset = asset
+        self.asset = normalize_asset_symbol(asset)
         self.reset_state()
 
     def reset_state(self) -> None:
@@ -523,24 +480,6 @@ class CandleEngine:
             close=candle.close,
             tick_count=candle.tick_count,
             synthetic=candle.synthetic,
-        )
-
-    def _new_candle(
-        self,
-        bucket_start: float,
-        price: float,
-        tick_count: int,
-        synthetic: bool,
-    ) -> Candle:
-        return Candle(
-            asset=self.asset,
-            start_ts=bucket_start,
-            open=price,
-            high=price,
-            low=price,
-            close=price,
-            tick_count=tick_count,
-            synthetic=synthetic,
         )
 
     def _start_new_candle(
@@ -582,29 +521,17 @@ class CandleEngine:
         else:
             self.closed_candle_history.append(candle)
 
-        limit = max_candles()
-        if len(self.closed_candle_history) > limit:
-            self.closed_candle_history = self.closed_candle_history[-limit:]
-
         self.closed_candles = len(self.closed_candle_history)
 
-    def _advance_to_bucket(self, target_bucket_start: float, fill_price: float) -> list[Candle]:
-        if self.current_candle is None:
-            self._start_new_candle(target_bucket_start, fill_price, tick_count=0, synthetic=True)
+    def _advance_to_bucket(self, target_bucket_start: float) -> list[Candle]:
+        candle = self.current_candle
+        if candle is None or target_bucket_start <= candle.start_ts:
             return []
 
-        size = candle_seconds()
-        closed_candles: list[Candle] = []
-
-        while target_bucket_start > self.current_candle.start_ts:
-            closed = self._clone_candle(self.current_candle)
-            self._append_closed_candle(closed)
-            closed_candles.append(closed)
-
-            next_bucket = self.current_candle.start_ts + size
-            self._start_new_candle(next_bucket, fill_price, tick_count=0, synthetic=True)
-
-        return closed_candles
+        closed = self._clone_candle(candle)
+        self._append_closed_candle(closed)
+        self.current_candle = None
+        return [closed]
 
     def ingest_tick(self, raw_ts: float, price: float) -> list[Candle]:
         ts = normalize_ts(raw_ts)
@@ -621,16 +548,17 @@ class CandleEngine:
             return []
 
         if self.current_candle is None:
+            if self.closed_candle_history and bucket_start <= self.closed_candle_history[-1].start_ts:
+                return []
             self._start_new_candle(bucket_start, price, tick_count=1, synthetic=False)
             self.last_tick_ts = ts
             self.last_price = price
             return []
 
-        fill_price = self.last_price if self.last_price is not None else self.current_candle.close
         closed_candles: list[Candle] = []
 
         if bucket_start > self.current_candle.start_ts:
-            closed_candles = self._advance_to_bucket(bucket_start, fill_price)
+            closed_candles = self._advance_to_bucket(bucket_start)
 
         self.last_tick_ts = ts
         self.last_price = price
@@ -656,25 +584,7 @@ class CandleEngine:
         if due_bucket <= self.current_candle.start_ts:
             return []
 
-        return self._advance_to_bucket(due_bucket, self.last_price)
-
-    def seed_closed_candle(self, raw_ts: float, o: float, h: float, l: float, c_: float) -> None:
-        ts = normalize_ts(raw_ts)
-        bucket_start = self._bucket_start(ts)
-
-        candle = Candle(
-            asset=self.asset,
-            start_ts=bucket_start,
-            open=o,
-            high=h,
-            low=l,
-            close=c_,
-            tick_count=0,
-            synthetic=False,
-        )
-        self._append_closed_candle(candle)
-        self.last_tick_ts = bucket_start + candle_seconds()
-        self.last_price = c_
+        return self._advance_to_bucket(due_bucket)
 
     def merge_closed_candles(self, candles: list[Candle]) -> int:
         if not candles:
@@ -691,8 +601,7 @@ class CandleEngine:
             loaded += 1
 
         ordered = [merged[key] for key in sorted(merged)]
-        limit = max_candles()
-        self.closed_candle_history = ordered[-limit:]
+        self.closed_candle_history = ordered
         self.closed_candles = len(self.closed_candle_history)
 
         if self.closed_candle_history:
@@ -710,61 +619,6 @@ class CandleEngine:
             self.ingest_tick(ts, price)
             loaded += 1
         return loaded
-
-    def export_state(self, limit: int) -> dict[str, Any]:
-        closed_candles = self.closed_candle_history[-max(1, limit):]
-        return {
-            "schema_version": RUNTIME_STATE_SCHEMA_VERSION,
-            "asset": self.asset,
-            "saved_at": round(time.time(), 3),
-            "closed_candle_history": [candle_to_dict(candle) for candle in closed_candles],
-            "current_candle": candle_to_dict(self.current_candle) if self.current_candle is not None else None,
-            "last_price": self.last_price,
-            "last_tick_ts": self.last_tick_ts,
-        }
-
-    def restore_state(self, payload: dict[str, Any]) -> int:
-        self.reset_state()
-
-        if not isinstance(payload, dict):
-            return 0
-
-        schema_version = int(payload.get("schema_version", 0) or 0)
-        if schema_version != RUNTIME_STATE_SCHEMA_VERSION:
-            return 0
-
-        restored_candles: list[Candle] = []
-        for item in payload.get("closed_candle_history", []):
-            candle = candle_from_dict(item)
-            if candle is not None and candle.asset == self.asset:
-                restored_candles.append(candle)
-
-        if restored_candles:
-            self.merge_closed_candles(restored_candles)
-
-        current_candle = candle_from_dict(payload.get("current_candle"))
-        now_ts = time.time()
-        if (
-            current_candle is not None
-            and current_candle.asset == self.asset
-            and current_candle.start_ts + (candle_seconds() * 2) > now_ts
-        ):
-            restored_last_tick_ts = to_float(payload.get("last_tick_ts"))
-            self.current_candle = current_candle
-            self.last_price = current_candle.close
-            self.last_tick_ts = max(
-                normalize_ts(restored_last_tick_ts) if restored_last_tick_ts is not None else current_candle.start_ts,
-                current_candle.start_ts,
-            )
-
-        last_price = to_float(payload.get("last_price"))
-        last_tick_ts = to_float(payload.get("last_tick_ts"))
-        if last_price is not None:
-            self.last_price = last_price
-        if last_tick_ts is not None:
-            self.last_tick_ts = normalize_ts(last_tick_ts)
-
-        return len(restored_candles)
 
     def status_line(self) -> str:
         if self.last_price is None or self.current_candle is None:
@@ -794,1051 +648,6 @@ class CandleEngine:
             f"{c('ticks', Ansi.WHITE)}={c(str(current.tick_count), Ansi.BRIGHT_YELLOW)} | "
             f"{c('closed', Ansi.WHITE)}={c(str(self.closed_candles), Ansi.BRIGHT_BLUE)} | "
             f"{c('bucket', Ansi.WHITE)}={c(str(int(current.start_ts)), bucket_color)}"
-        )
-
-
-# =============================================================================
-# TREND DATA MODELS
-# =============================================================================
-
-@dataclass
-class SwingPoint:
-    kind: str
-    index: int
-    price: float
-    candle_start_ts: float
-
-
-@dataclass
-class BreakEvent:
-    direction: str
-    broken_swing_kind: str
-    broken_price: float
-    close_price: float
-    candle_start_ts: float
-    continuation: bool = False
-    displacement: bool = False
-
-
-@dataclass
-class ProtectedShelf:
-    side: str
-    price: float
-    source: str
-    created_candle_start_ts: float
-    touched: bool = False
-    holding: bool = False
-    invalidated: bool = False
-    last_touch_candle_start_ts: Optional[float] = None
-
-
-@dataclass
-class TrendSnapshot:
-    mode: str
-    phase: str
-    last_break_direction: str
-    displacement: bool
-    last_closed_candle_start_ts: float
-    last_swing_high: Optional[float] = None
-    last_swing_low: Optional[float] = None
-    active_shelf_price: Optional[float] = None
-    active_shelf_side: str = "NONE"
-    active_shelf_source: str = "NONE"
-    shelf_retest_active: bool = False
-    extension_active: bool = False
-    reaction_active: bool = False
-    break_event: Optional[BreakEvent] = None
-
-
-
-# =============================================================================
-# TREND ENGINE
-# =============================================================================
-
-class TrendEngine:
-    def __init__(self, asset: str) -> None:
-        self.asset = asset
-        self.reset_state()
-
-    def reset_state(self) -> None:
-        self.current_mode: str = "WARMING"
-        self.current_phase: str = "WARMING"
-        self.last_break_direction: str = "NONE"
-        self.last_processed_candle_start_ts: Optional[float] = None
-
-        self.last_swing_high: Optional[SwingPoint] = None
-        self.last_swing_low: Optional[SwingPoint] = None
-        self.last_break_event: Optional[BreakEvent] = None
-        self.last_displacement_event: Optional[BreakEvent] = None
-        self.pending_displacement_event: Optional[BreakEvent] = None
-
-        self.active_shelf: Optional[ProtectedShelf] = None
-
-        self.current_leg_direction: str = "NONE"
-        self.current_leg_start_ts: Optional[float] = None
-        self.current_leg_break_price: Optional[float] = None
-        self.current_leg_extreme_price: Optional[float] = None
-        self.current_pullback_ratio: float = 0.0
-        self.last_confirmed_shelf_touch_ts: Optional[float] = None
-
-        self.reaction_streak: int = 0
-
-        self.last_entry_flags: dict[str, bool] = {
-            "buy_continuation_ready": False,
-            "sell_continuation_ready": False,
-            "buy_reversal_ready": False,
-            "sell_reversal_ready": False,
-            "buy_breakout_watch": False,
-            "sell_breakout_watch": False,
-        }
-
-        self.current_snapshot: Optional[TrendSnapshot] = None
-
-    def _swing_left_bars(self) -> int:
-        return max(1, int(get_param("trend_swing_left_bars", 2)))
-
-    def _swing_right_bars(self) -> int:
-        return max(1, int(get_param("trend_swing_right_bars", 2)))
-
-    def _retest_buffer_points(self) -> int:
-        return max(1, int(get_param("trend_retest_buffer_points", 3)))
-
-    def _extension_buffer_points(self) -> int:
-        return max(2, int(get_param("trend_extension_buffer_points", 8)))
-
-    def _displacement_buffer_points(self) -> int:
-        return max(2, int(get_param("trend_displacement_buffer_points", 6)))
-
-    def _followthrough_buffer_points(self) -> int:
-        return max(2, int(get_param("trend_followthrough_buffer_points", 6)))
-
-    def _range_reaction_limit(self) -> int:
-        return max(2, int(get_param("trend_range_reaction_limit", 3)))
-
-    def _resumption_buffer_points(self) -> int:
-        return max(2, int(get_param("trend_resumption_buffer_points", 5)))
-
-    def _pullback_activation_ratio(self) -> float:
-        value = float(get_param("trend_pullback_activation_ratio", 0.25))
-        return min(max(value, 0.05), 0.95)
-
-    def _deep_pullback_ratio(self) -> float:
-        value = float(get_param("trend_deep_pullback_ratio", 0.66))
-        return min(max(value, 0.25), 0.98)
-
-    def _displacement_body_ratio(self) -> float:
-        value = float(get_param("trend_displacement_body_ratio", 0.60))
-        return min(max(value, 0.10), 1.00)
-
-    def _mode_for_direction(self, direction: str) -> str:
-        return "UPTREND" if direction == "UP" else "DOWNTREND"
-
-    def _side_for_direction(self, direction: str) -> str:
-        return "BUY" if direction == "UP" else "SELL"
-
-    def _direction_matches_mode(self, direction: str, mode: str) -> bool:
-        return (
-            (direction == "UP" and mode == "UPTREND")
-            or (direction == "DOWN" and mode == "DOWNTREND")
-        )
-
-    def _opposite_trend_context(self, direction: str) -> bool:
-        return (
-            (direction == "UP" and self.current_mode == "DOWNTREND")
-            or (direction == "DOWN" and self.current_mode == "UPTREND")
-        )
-
-    def _detect_swings(
-        self,
-        candles: list[Candle],
-    ) -> tuple[list[SwingPoint], list[SwingPoint]]:
-        left_bars = self._swing_left_bars()
-        right_bars = self._swing_right_bars()
-
-        if len(candles) < (left_bars + right_bars + 1):
-            return [], []
-
-        swing_highs: list[SwingPoint] = []
-        swing_lows: list[SwingPoint] = []
-
-        for index in range(left_bars, len(candles) - right_bars):
-            current = candles[index]
-            left_side = candles[index - left_bars:index]
-            right_side = candles[index + 1:index + 1 + right_bars]
-            around = left_side + right_side
-
-            if not around:
-                continue
-
-            if all(current.high > other.high for other in around):
-                swing_highs.append(
-                    SwingPoint(
-                        kind="HIGH",
-                        index=index,
-                        price=current.high,
-                        candle_start_ts=current.start_ts,
-                    )
-                )
-
-            if all(current.low < other.low for other in around):
-                swing_lows.append(
-                    SwingPoint(
-                        kind="LOW",
-                        index=index,
-                        price=current.low,
-                        candle_start_ts=current.start_ts,
-                    )
-                )
-
-        return swing_highs, swing_lows
-
-    def _latest_swing_before_index(
-        self,
-        swings: list[SwingPoint],
-        candle_index: int,
-    ) -> Optional[SwingPoint]:
-        for swing in reversed(swings):
-            if swing.index < candle_index:
-                return swing
-        return None
-
-    def _candle_range(self, candle: Candle) -> float:
-        return max(0.0, candle.high - candle.low)
-
-    def _candle_body(self, candle: Candle) -> float:
-        return abs(candle.close - candle.open)
-
-    def _close_near_extreme(self, candle: Candle, direction: str, point_size: float) -> bool:
-        range_size = max(point_size, self._candle_range(candle))
-        tail_allowance = max(point_size * 2, range_size * 0.20)
-
-        if direction == "UP":
-            return candle.close >= (candle.high - tail_allowance)
-
-        return candle.close <= (candle.low + tail_allowance)
-
-    def _is_countertrend_candle(self, candle: Candle, mode: str) -> bool:
-        if mode == "UPTREND":
-            return candle.close < candle.open
-        if mode == "DOWNTREND":
-            return candle.close > candle.open
-        return False
-
-    def _is_displacement_break(
-        self,
-        candle: Candle,
-        direction: str,
-        broken_price: float,
-    ) -> bool:
-        if not self._opposite_trend_context(direction):
-            return False
-
-        point_size = infer_price_step(candle.close)
-        buffer_price = point_size * self._displacement_buffer_points()
-        body = self._candle_body(candle)
-        range_size = max(point_size, self._candle_range(candle))
-        body_ratio = body / range_size
-
-        if direction == "UP":
-            cleared_level = candle.close >= (broken_price + buffer_price)
-        else:
-            cleared_level = candle.close <= (broken_price - buffer_price)
-
-        return (
-            body_ratio >= self._displacement_body_ratio()
-            and cleared_level
-            and self._close_near_extreme(candle, direction, point_size)
-        )
-
-    def _detect_break_event(
-        self,
-        candles: list[Candle],
-        swing_highs: list[SwingPoint],
-        swing_lows: list[SwingPoint],
-    ) -> Optional[BreakEvent]:
-        if len(candles) < 2:
-            return None
-
-        last_index = len(candles) - 1
-        last_candle = candles[last_index]
-        prev_candle = candles[last_index - 1]
-
-        last_swing_high = self._latest_swing_before_index(swing_highs, last_index)
-        last_swing_low = self._latest_swing_before_index(swing_lows, last_index)
-
-        broke_up = (
-            last_swing_high is not None
-            and last_candle.close > last_swing_high.price
-            and prev_candle.close <= last_swing_high.price
-        )
-        broke_down = (
-            last_swing_low is not None
-            and last_candle.close < last_swing_low.price
-            and prev_candle.close >= last_swing_low.price
-        )
-
-        if not broke_up and not broke_down:
-            return None
-
-        event: Optional[BreakEvent] = None
-
-        if broke_up and not broke_down:
-            assert last_swing_high is not None
-            event = BreakEvent(
-                direction="UP",
-                broken_swing_kind="HIGH",
-                broken_price=last_swing_high.price,
-                close_price=last_candle.close,
-                candle_start_ts=last_candle.start_ts,
-            )
-        elif broke_down and not broke_up:
-            assert last_swing_low is not None
-            event = BreakEvent(
-                direction="DOWN",
-                broken_swing_kind="LOW",
-                broken_price=last_swing_low.price,
-                close_price=last_candle.close,
-                candle_start_ts=last_candle.start_ts,
-            )
-        else:
-            assert last_swing_high is not None
-            assert last_swing_low is not None
-
-            up_distance = abs(last_candle.close - last_swing_high.price)
-            down_distance = abs(last_candle.close - last_swing_low.price)
-
-            if up_distance >= down_distance:
-                event = BreakEvent(
-                    direction="UP",
-                    broken_swing_kind="HIGH",
-                    broken_price=last_swing_high.price,
-                    close_price=last_candle.close,
-                    candle_start_ts=last_candle.start_ts,
-                )
-            else:
-                event = BreakEvent(
-                    direction="DOWN",
-                    broken_swing_kind="LOW",
-                    broken_price=last_swing_low.price,
-                    close_price=last_candle.close,
-                    candle_start_ts=last_candle.start_ts,
-                )
-
-        assert event is not None
-
-        if self.current_mode in ("UPTREND", "DOWNTREND"):
-            if self._direction_matches_mode(event.direction, self.current_mode):
-                event.continuation = True
-            else:
-                event.displacement = self._is_displacement_break(
-                    candle=last_candle,
-                    direction=event.direction,
-                    broken_price=event.broken_price,
-                )
-        else:
-            event.continuation = True
-
-        return event
-
-    def _make_shelf_from_break(self, break_event: BreakEvent) -> ProtectedShelf:
-        if break_event.direction == "UP":
-            return ProtectedShelf(
-                side="BUY",
-                price=break_event.broken_price,
-                source="BROKEN_HIGH",
-                created_candle_start_ts=break_event.candle_start_ts,
-            )
-
-        return ProtectedShelf(
-            side="SELL",
-            price=break_event.broken_price,
-            source="BROKEN_LOW",
-            created_candle_start_ts=break_event.candle_start_ts,
-        )
-
-    def _should_replace_shelf(
-        self,
-        break_event: BreakEvent,
-    ) -> bool:
-        if self.active_shelf is None:
-            return True
-
-        if self.active_shelf.invalidated:
-            return True
-
-        if break_event.displacement:
-            return True
-
-        if break_event.direction == "UP" and self.active_shelf.side != "BUY":
-            return True
-
-        if break_event.direction == "DOWN" and self.active_shelf.side != "SELL":
-            return True
-
-        if not replace_shelf_on_continuation_break():
-            return False
-
-        if break_event.direction == "UP" and self.active_shelf.side == "BUY":
-            return break_event.broken_price > self.active_shelf.price
-
-        if break_event.direction == "DOWN" and self.active_shelf.side == "SELL":
-            return break_event.broken_price < self.active_shelf.price
-
-        return False
-
-    def _evaluate_shelf_state(
-        self,
-        candle: Candle,
-        shelf: Optional[ProtectedShelf],
-    ) -> tuple[bool, bool, bool]:
-        if shelf is None:
-            return False, False, False
-
-        point_size = infer_price_step(candle.close)
-        buffer_price = point_size * self._retest_buffer_points()
-
-        touched = False
-        held = False
-        invalidated = False
-
-        if shelf.side == "BUY":
-            touched = candle.low <= (shelf.price + buffer_price)
-            held = candle.close >= (shelf.price - buffer_price)
-            invalidated = candle.close < (shelf.price - buffer_price)
-        else:
-            touched = candle.high >= (shelf.price - buffer_price)
-            held = candle.close <= (shelf.price + buffer_price)
-            invalidated = candle.close > (shelf.price + buffer_price)
-
-        if touched:
-            shelf.touched = True
-            shelf.last_touch_candle_start_ts = candle.start_ts
-
-        shelf.holding = held and not invalidated
-        shelf.invalidated = invalidated
-
-        retest_active = touched and held and not invalidated
-        return retest_active, held, invalidated
-
-    def _extension_active(
-        self,
-        candle: Candle,
-        shelf: Optional[ProtectedShelf],
-    ) -> bool:
-        if shelf is None or shelf.invalidated:
-            return False
-
-        point_size = infer_price_step(candle.close)
-        extension_buffer = point_size * self._extension_buffer_points()
-
-        if shelf.side == "BUY":
-            return candle.close >= (shelf.price + extension_buffer)
-
-        return candle.close <= (shelf.price - extension_buffer)
-
-    def _resumption_active(
-        self,
-        candle: Candle,
-        shelf: Optional[ProtectedShelf],
-        retest_active: bool,
-    ) -> bool:
-        if shelf is None or shelf.invalidated:
-            return False
-
-        if retest_active:
-            self.last_confirmed_shelf_touch_ts = candle.start_ts
-            return False
-
-        if self.last_confirmed_shelf_touch_ts is None:
-            return False
-
-        if candle.start_ts <= self.last_confirmed_shelf_touch_ts:
-            return False
-
-        point_size = infer_price_step(candle.close)
-        resumption_buffer = point_size * self._resumption_buffer_points()
-
-        if shelf.side == "BUY":
-            return candle.close >= (shelf.price + resumption_buffer)
-
-        return candle.close <= (shelf.price - resumption_buffer)
-
-    def _displacement_followthrough_state(
-        self,
-        candle: Candle,
-        shelf: Optional[ProtectedShelf],
-    ) -> tuple[bool, bool]:
-        if self.pending_displacement_event is None or shelf is None:
-            return False, False
-
-        if candle.start_ts <= self.pending_displacement_event.candle_start_ts:
-            return False, False
-
-        point_size = infer_price_step(candle.close)
-        retest_buffer = point_size * self._retest_buffer_points()
-        followthrough_buffer = point_size * self._followthrough_buffer_points()
-
-        direction = self.pending_displacement_event.direction
-        pending_close = self.pending_displacement_event.close_price
-
-        if direction == "UP":
-            confirmed = (
-                candle.close >= max(pending_close, shelf.price + followthrough_buffer)
-                and candle.close >= candle.open
-            )
-            failed = candle.close < (shelf.price - retest_buffer)
-            return confirmed, failed
-
-        confirmed = (
-            candle.close <= min(pending_close, shelf.price - followthrough_buffer)
-            and candle.close <= candle.open
-        )
-        failed = candle.close > (shelf.price + retest_buffer)
-        return confirmed, failed
-
-    def _start_new_leg_from_break(self, break_event: BreakEvent) -> None:
-        self.current_leg_direction = break_event.direction
-        self.current_leg_start_ts = break_event.candle_start_ts
-        self.current_leg_break_price = break_event.broken_price
-        self.current_leg_extreme_price = break_event.close_price
-        self.current_pullback_ratio = 0.0
-        self.last_confirmed_shelf_touch_ts = None
-        self.reaction_streak = 0
-
-    def _continue_leg_from_break(self, break_event: BreakEvent) -> None:
-        if self.current_leg_direction != break_event.direction:
-            self._start_new_leg_from_break(break_event)
-            return
-
-        if self.current_leg_break_price is None:
-            self.current_leg_break_price = break_event.broken_price
-        else:
-            if break_event.direction == "UP":
-                self.current_leg_break_price = min(self.current_leg_break_price, break_event.broken_price)
-            else:
-                self.current_leg_break_price = max(self.current_leg_break_price, break_event.broken_price)
-
-        if self.current_leg_extreme_price is None:
-            self.current_leg_extreme_price = break_event.close_price
-        else:
-            if break_event.direction == "UP":
-                self.current_leg_extreme_price = max(self.current_leg_extreme_price, break_event.close_price)
-            else:
-                self.current_leg_extreme_price = min(self.current_leg_extreme_price, break_event.close_price)
-
-    def _update_leg_extreme(self, candle: Candle) -> None:
-        if self.current_leg_direction == "UP":
-            if self.current_leg_extreme_price is None:
-                self.current_leg_extreme_price = candle.high
-            else:
-                self.current_leg_extreme_price = max(self.current_leg_extreme_price, candle.high)
-        elif self.current_leg_direction == "DOWN":
-            if self.current_leg_extreme_price is None:
-                self.current_leg_extreme_price = candle.low
-            else:
-                self.current_leg_extreme_price = min(self.current_leg_extreme_price, candle.low)
-
-    def _leg_retracement_ratio(
-        self,
-        candle: Candle,
-        shelf: Optional[ProtectedShelf],
-    ) -> float:
-        if shelf is None or self.current_leg_extreme_price is None:
-            return 0.0
-
-        extreme = self.current_leg_extreme_price
-        shelf_price = shelf.price
-
-        if shelf.side == "BUY":
-            move = extreme - shelf_price
-            if move <= 0:
-                return 0.0
-            retrace = extreme - candle.close
-        else:
-            move = shelf_price - extreme
-            if move <= 0:
-                return 0.0
-            retrace = candle.close - extreme
-
-        ratio = retrace / move
-        return min(max(ratio, 0.0), 2.0)
-
-    def _update_reaction_streak(
-        self,
-        countertrend_candle: bool,
-        retest_active: bool,
-        extension_active: bool,
-        resumption_active: bool,
-    ) -> None:
-        if self.current_mode not in ("UPTREND", "DOWNTREND"):
-            self.reaction_streak = 0
-            return
-
-        if retest_active or extension_active or resumption_active:
-            self.reaction_streak = 0
-            return
-
-        if countertrend_candle:
-            self.reaction_streak += 1
-        else:
-            self.reaction_streak = 0
-
-    def _range_active(
-        self,
-        has_structure: bool,
-        shelf: Optional[ProtectedShelf],
-        retest_active: bool,
-        extension_active: bool,
-        resumption_active: bool,
-        pullback_ratio: float,
-    ) -> bool:
-        if self.pending_displacement_event is not None:
-            return False
-
-        if not has_structure or shelf is None or shelf.invalidated:
-            return False
-
-        if retest_active or extension_active or resumption_active:
-            return False
-
-        if self.reaction_streak < self._range_reaction_limit():
-            return False
-
-        return self._pullback_activation_ratio() <= pullback_ratio <= self._deep_pullback_ratio()
-
-    def _apply_break_event(
-        self,
-        break_event: BreakEvent,
-    ) -> tuple[bool, bool]:
-        accepted_break = False
-        reaction_active = False
-
-        self.last_break_event = break_event
-        self.last_break_direction = break_event.direction
-
-        if self.current_mode in ("UPTREND", "DOWNTREND"):
-            if self._direction_matches_mode(break_event.direction, self.current_mode):
-                accepted_break = True
-            elif break_event.displacement:
-                accepted_break = True
-                self.last_displacement_event = break_event
-                self.pending_displacement_event = break_event
-            else:
-                reaction_active = True
-        else:
-            accepted_break = True
-
-        if accepted_break:
-            if break_event.displacement or self.current_leg_direction != break_event.direction:
-                self._start_new_leg_from_break(break_event)
-            else:
-                self._continue_leg_from_break(break_event)
-
-        if accepted_break and self._should_replace_shelf(break_event):
-            self.active_shelf = self._make_shelf_from_break(break_event)
-
-        return accepted_break, reaction_active
-
-    def _derive_mode_and_phase(
-        self,
-        break_event: Optional[BreakEvent],
-        accepted_break: bool,
-        reaction_active: bool,
-        has_structure: bool,
-        retest_active: bool,
-        extension_active: bool,
-        resumption_active: bool,
-        shelf_invalidated: bool,
-        displacement_confirmed_now: bool,
-        displacement_failed_now: bool,
-        countertrend_candle: bool,
-        range_active: bool,
-        pullback_ratio: float,
-    ) -> tuple[str, str, bool]:
-        displacement = bool(break_event and break_event.displacement and accepted_break)
-
-        if accepted_break and break_event is not None:
-            return (
-                self._mode_for_direction(break_event.direction),
-                "DISPLACEMENT" if break_event.displacement else "BREAKOUT",
-                displacement,
-            )
-
-        if displacement_failed_now:
-            if has_structure:
-                return "RANGE", "FAILED_DISPLACEMENT", False
-            return "WARMING", "FAILED_DISPLACEMENT", False
-
-        if self.current_mode in ("UPTREND", "DOWNTREND"):
-            if displacement_confirmed_now:
-                return self.current_mode, "CONFIRMED", False
-
-            if self.pending_displacement_event is not None:
-                if shelf_invalidated:
-                    if has_structure:
-                        return "RANGE", "FAILED_DISPLACEMENT", False
-                    return "WARMING", "FAILED_DISPLACEMENT", False
-
-                if retest_active:
-                    return self.current_mode, "RETEST", False
-
-                if countertrend_candle:
-                    return self.current_mode, "REACTION", False
-
-                return self.current_mode, "DISPLACEMENT", False
-
-            if range_active:
-                return "RANGE", "RANGE", False
-
-            if reaction_active:
-                return self.current_mode, "REACTION", False
-
-            if shelf_invalidated:
-                if has_structure:
-                    return "RANGE", "RESET", False
-                return "WARMING", "RESET", False
-
-            if retest_active:
-                if pullback_ratio >= self._deep_pullback_ratio():
-                    return self.current_mode, "DEEP_RETEST", False
-                return self.current_mode, "RETEST", False
-
-            if resumption_active:
-                return self.current_mode, "RESUMPTION", False
-
-            if pullback_ratio >= self._pullback_activation_ratio() and not extension_active:
-                return self.current_mode, "PULLBACK", False
-
-            if extension_active:
-                return self.current_mode, "EXTENSION", False
-
-            return self.current_mode, "TREND", False
-
-        if has_structure:
-            return "RANGE", "RANGE", False
-
-        return "WARMING", "WARMING", False
-
-    def _compute_entry_flags(
-        self,
-        phase: str,
-        mode: str,
-        shelf: Optional[ProtectedShelf],
-        reaction_active: bool,
-        displacement_confirmed_now: bool,
-    ) -> dict[str, bool]:
-        shelf_side = shelf.side if shelf is not None else "NONE"
-        shelf_ok = shelf is not None and shelf.holding and not shelf.invalidated
-
-        buy_continuation_ready = (
-            mode == "UPTREND"
-            and shelf_side == "BUY"
-            and shelf_ok
-            and phase in ("RETEST", "DEEP_RETEST", "RESUMPTION", "CONFIRMED")
-            and not reaction_active
-        )
-        sell_continuation_ready = (
-            mode == "DOWNTREND"
-            and shelf_side == "SELL"
-            and shelf_ok
-            and phase in ("RETEST", "DEEP_RETEST", "RESUMPTION", "CONFIRMED")
-            and not reaction_active
-        )
-
-        buy_reversal_ready = (
-            displacement_confirmed_now
-            and mode == "UPTREND"
-            and shelf_side == "BUY"
-            and shelf_ok
-        )
-        sell_reversal_ready = (
-            displacement_confirmed_now
-            and mode == "DOWNTREND"
-            and shelf_side == "SELL"
-            and shelf_ok
-        )
-
-        buy_breakout_watch = (
-            mode == "UPTREND"
-            and shelf_side == "BUY"
-            and phase in ("BREAKOUT", "EXTENSION")
-        )
-        sell_breakout_watch = (
-            mode == "DOWNTREND"
-            and shelf_side == "SELL"
-            and phase in ("BREAKOUT", "EXTENSION")
-        )
-
-        return {
-            "buy_continuation_ready": buy_continuation_ready,
-            "sell_continuation_ready": sell_continuation_ready,
-            "buy_reversal_ready": buy_reversal_ready,
-            "sell_reversal_ready": sell_reversal_ready,
-            "buy_breakout_watch": buy_breakout_watch,
-            "sell_breakout_watch": sell_breakout_watch,
-        }
-
-    def execution_context(self) -> dict[str, Any]:
-        snapshot = self.current_snapshot
-        return {
-            "mode": self.current_mode,
-            "phase": self.current_phase,
-            "last_break_direction": self.last_break_direction,
-            "active_shelf_side": snapshot.active_shelf_side if snapshot else "NONE",
-            "active_shelf_price": snapshot.active_shelf_price if snapshot else None,
-            "active_shelf_source": snapshot.active_shelf_source if snapshot else "NONE",
-            "shelf_retest_active": snapshot.shelf_retest_active if snapshot else False,
-            "extension_active": snapshot.extension_active if snapshot else False,
-            "reaction_active": snapshot.reaction_active if snapshot else False,
-            "leg_direction": self.current_leg_direction,
-            "leg_start_ts": self.current_leg_start_ts,
-            "leg_break_price": self.current_leg_break_price,
-            "leg_extreme_price": self.current_leg_extreme_price,
-            "pullback_ratio": self.current_pullback_ratio,
-            "entry_flags": dict(self.last_entry_flags),
-        }
-
-    def entry_flags(self) -> dict[str, bool]:
-        return dict(self.last_entry_flags)
-
-    def _build_snapshot(self, candles: list[Candle]) -> Optional[TrendSnapshot]:
-        if not candles:
-            return None
-
-        swing_highs, swing_lows = self._detect_swings(candles)
-
-        self.last_swing_high = swing_highs[-1] if swing_highs else None
-        self.last_swing_low = swing_lows[-1] if swing_lows else None
-
-        last_candle = candles[-1]
-        break_event = self._detect_break_event(candles, swing_highs, swing_lows)
-
-        accepted_break = False
-        reaction_active = False
-
-        if break_event is not None:
-            accepted_break, reaction_active = self._apply_break_event(break_event)
-
-        retest_active = False
-        shelf_invalidated = False
-
-        if self.active_shelf is not None:
-            retest_active, _, shelf_invalidated = self._evaluate_shelf_state(
-                candle=last_candle,
-                shelf=self.active_shelf,
-            )
-
-        displacement_confirmed_now, displacement_failed_now = self._displacement_followthrough_state(
-            last_candle,
-            self.active_shelf,
-        )
-
-        if displacement_confirmed_now:
-            self.pending_displacement_event = None
-
-        if displacement_failed_now:
-            self.pending_displacement_event = None
-            if self.active_shelf is not None:
-                self.active_shelf.invalidated = True
-
-        extension_active = self._extension_active(last_candle, self.active_shelf)
-        resumption_active = self._resumption_active(last_candle, self.active_shelf, retest_active)
-        has_structure = self.last_swing_high is not None and self.last_swing_low is not None
-        countertrend_candle = self._is_countertrend_candle(last_candle, self.current_mode)
-
-        if self.current_leg_direction in ("UP", "DOWN"):
-            self._update_leg_extreme(last_candle)
-
-        self.current_pullback_ratio = self._leg_retracement_ratio(last_candle, self.active_shelf)
-
-        self._update_reaction_streak(
-            countertrend_candle=countertrend_candle,
-            retest_active=retest_active,
-            extension_active=extension_active,
-            resumption_active=resumption_active,
-        )
-
-        range_active = self._range_active(
-            has_structure=has_structure,
-            shelf=self.active_shelf,
-            retest_active=retest_active,
-            extension_active=extension_active,
-            resumption_active=resumption_active,
-            pullback_ratio=self.current_pullback_ratio,
-        )
-
-        next_mode, next_phase, displacement = self._derive_mode_and_phase(
-            break_event=break_event,
-            accepted_break=accepted_break,
-            reaction_active=reaction_active,
-            has_structure=has_structure,
-            retest_active=retest_active,
-            extension_active=extension_active,
-            resumption_active=resumption_active,
-            shelf_invalidated=shelf_invalidated or displacement_failed_now,
-            displacement_confirmed_now=displacement_confirmed_now,
-            displacement_failed_now=displacement_failed_now,
-            countertrend_candle=countertrend_candle,
-            range_active=range_active,
-            pullback_ratio=self.current_pullback_ratio,
-        )
-
-        if (shelf_invalidated or displacement_failed_now) and next_mode in ("RANGE", "WARMING"):
-            self.active_shelf = None
-
-        self.current_mode = next_mode
-        self.current_phase = next_phase
-        self.last_processed_candle_start_ts = last_candle.start_ts
-
-        self.last_entry_flags = self._compute_entry_flags(
-            phase=next_phase,
-            mode=next_mode,
-            shelf=self.active_shelf,
-            reaction_active=reaction_active or countertrend_candle,
-            displacement_confirmed_now=displacement_confirmed_now,
-        )
-
-        snapshot = TrendSnapshot(
-            mode=self.current_mode,
-            phase=self.current_phase,
-            last_break_direction=self.last_break_direction,
-            displacement=displacement,
-            last_closed_candle_start_ts=last_candle.start_ts,
-            last_swing_high=self.last_swing_high.price if self.last_swing_high else None,
-            last_swing_low=self.last_swing_low.price if self.last_swing_low else None,
-            active_shelf_price=self.active_shelf.price if self.active_shelf else None,
-            active_shelf_side=self.active_shelf.side if self.active_shelf else "NONE",
-            active_shelf_source=self.active_shelf.source if self.active_shelf else "NONE",
-            shelf_retest_active=retest_active,
-            extension_active=extension_active or resumption_active,
-            reaction_active=reaction_active or countertrend_candle,
-            break_event=break_event,
-        )
-        self.current_snapshot = snapshot
-        return snapshot
-
-    def rebuild_from_history(self, candles: list[Candle]) -> Optional[TrendSnapshot]:
-        self.reset_state()
-
-        if not candles:
-            return None
-
-        progressive: list[Candle] = []
-        latest: Optional[TrendSnapshot] = None
-
-        for candle in candles:
-            progressive.append(candle)
-            latest = self._build_snapshot(progressive)
-
-        return latest
-
-    def process_closed_candle(
-        self,
-        candles: list[Candle],
-        candle: Candle,
-    ) -> Optional[TrendSnapshot]:
-        if self.last_processed_candle_start_ts == candle.start_ts:
-            return self.current_snapshot
-        return self._build_snapshot(candles)
-
-    def status_line(self, price: Optional[float]) -> str:
-        snapshot = self.current_snapshot
-        if snapshot is None:
-            return (
-                f"{c('trend', Ansi.WHITE)}={c('WARMING', Ansi.BRIGHT_YELLOW)} | "
-                f"{c('phase', Ansi.WHITE)}={c('WARMING', Ansi.DIM + Ansi.WHITE)} | "
-                f"{c('shelf', Ansi.WHITE)}={c('NONE', Ansi.DIM + Ansi.WHITE)}"
-            )
-
-        anchor_price = price
-        if anchor_price is None:
-            anchor_price = (
-                snapshot.active_shelf_price
-                or snapshot.last_swing_high
-                or snapshot.last_swing_low
-            )
-
-        point_size = infer_price_step(anchor_price)
-
-        if snapshot.mode == "UPTREND":
-            mode_color = Ansi.BRIGHT_GREEN
-        elif snapshot.mode == "DOWNTREND":
-            mode_color = Ansi.BRIGHT_RED
-        elif snapshot.mode == "RANGE":
-            mode_color = Ansi.BRIGHT_YELLOW
-        else:
-            mode_color = Ansi.DIM + Ansi.WHITE
-
-        phase_color = Ansi.BRIGHT_CYAN
-        if snapshot.phase == "DISPLACEMENT":
-            phase_color = Ansi.BRIGHT_MAGENTA
-        elif snapshot.phase in ("CONFIRMED", "RESUMPTION"):
-            phase_color = Ansi.BRIGHT_GREEN
-        elif snapshot.phase in ("REACTION", "PULLBACK", "DEEP_RETEST"):
-            phase_color = Ansi.BRIGHT_YELLOW
-        elif snapshot.phase in ("RESET", "FAILED_DISPLACEMENT"):
-            phase_color = Ansi.BRIGHT_RED
-
-        displacement_text = "YES" if snapshot.displacement else "NO"
-        displacement_color = Ansi.BRIGHT_MAGENTA if snapshot.displacement else Ansi.DIM + Ansi.WHITE
-        break_color = (
-            Ansi.BRIGHT_GREEN if snapshot.last_break_direction == "UP"
-            else Ansi.BRIGHT_RED if snapshot.last_break_direction == "DOWN"
-            else Ansi.DIM + Ansi.WHITE
-        )
-
-        sh_text = (
-            format_price(snapshot.last_swing_high, point_size)
-            if snapshot.last_swing_high is not None
-            else "-"
-        )
-        sl_text = (
-            format_price(snapshot.last_swing_low, point_size)
-            if snapshot.last_swing_low is not None
-            else "-"
-        )
-        shelf_text = (
-            f"{snapshot.active_shelf_side}@{format_price(snapshot.active_shelf_price, point_size)}"
-            if snapshot.active_shelf_price is not None
-            else "NONE"
-        )
-        shelf_color = (
-            Ansi.BRIGHT_GREEN if snapshot.active_shelf_side == "BUY"
-            else Ansi.BRIGHT_RED if snapshot.active_shelf_side == "SELL"
-            else Ansi.DIM + Ansi.WHITE
-        )
-        retest_text = "YES" if snapshot.shelf_retest_active else "NO"
-        retest_color = Ansi.BRIGHT_CYAN if snapshot.shelf_retest_active else Ansi.DIM + Ansi.WHITE
-
-        extension_text = "YES" if snapshot.extension_active else "NO"
-        extension_color = Ansi.BRIGHT_GREEN if snapshot.extension_active else Ansi.DIM + Ansi.WHITE
-
-        reaction_text = "YES" if snapshot.reaction_active else "NO"
-        reaction_color = Ansi.BRIGHT_YELLOW if snapshot.reaction_active else Ansi.DIM + Ansi.WHITE
-
-        pullback_text = f"{self.current_pullback_ratio:.2f}"
-        flags = self.last_entry_flags
-        flags_text = (
-            f"bc{int(flags['buy_continuation_ready'])}"
-            f"/sc{int(flags['sell_continuation_ready'])}"
-            f"/br{int(flags['buy_reversal_ready'])}"
-            f"/sr{int(flags['sell_reversal_ready'])}"
-        )
-        flags_color = Ansi.BRIGHT_GREEN if any(flags.values()) else Ansi.DIM + Ansi.WHITE
-
-        return (
-            f"{c('trend', Ansi.WHITE)}={c(snapshot.mode, mode_color)} | "
-            f"{c('phase', Ansi.WHITE)}={c(snapshot.phase, phase_color)} | "
-            f"{c('break', Ansi.WHITE)}={c(snapshot.last_break_direction, break_color)} | "
-            f"{c('disp', Ansi.WHITE)}={c(displacement_text, displacement_color)} | "
-            f"{c('sh', Ansi.WHITE)}={c(sh_text, Ansi.BRIGHT_MAGENTA)} | "
-            f"{c('sl', Ansi.WHITE)}={c(sl_text, Ansi.BRIGHT_BLUE)} | "
-            f"{c('shelf', Ansi.WHITE)}={c(shelf_text, shelf_color)} | "
-            f"{c('retest', Ansi.WHITE)}={c(retest_text, retest_color)} | "
-            f"{c('ext', Ansi.WHITE)}={c(extension_text, extension_color)} | "
-            f"{c('react', Ansi.WHITE)}={c(reaction_text, reaction_color)} | "
-            f"{c('pb', Ansi.WHITE)}={c(pullback_text, Ansi.BRIGHT_YELLOW)} | "
-            f"{c('flags', Ansi.WHITE)}={c(flags_text, flags_color)}"
         )
 
 
@@ -2050,14 +859,10 @@ class DevToolsSocketSniffer:
     def __init__(self) -> None:
         self.discovery = DevToolsDiscovery()
         self.decoder = PayloadDecoder()
-        self.runtime_store = RuntimeStore(runtime_state_dir())
         self._runtime_lock = threading.RLock()
         self._heartbeat_stop = threading.Event()
-        self.trade_executor = TradeExecutor(
-            mode=str(get_param("executor_mode", "demo")).lower(),
-            dry_run=self._bool_param("executor_dry_run", True),
-            result_callback=self.on_trade_executor_result,
-        )
+        self._config_generation = CONFIG_STORE.reload_generation()
+        self.trade_executor = self._create_trade_executor()
 
         self.assets: dict[str, AssetRuntime] = {}
 
@@ -2077,19 +882,100 @@ class DevToolsSocketSniffer:
         )
         self._heartbeat_thread.start()
 
-    def _bool_param(self, name: str, default: bool) -> bool:
-        value = get_param(name, default)
-        if isinstance(value, str):
-            return value.strip().lower() in {"1", "true", "yes", "on"}
-        return bool(value)
+    def _bool_param(self, name: str) -> bool:
+        return get_bool_param(name)
 
     def _execution_enabled(self) -> bool:
-        return self._bool_param("execution_enabled", True)
+        return self._bool_param("execution_enabled")
+
+    def _sr_enabled(self) -> bool:
+        return self._bool_param("sr_enabled")
+
+    def _debug_reason_logging(self) -> bool:
+        return self._bool_param("debug_reason_logging")
+
+    def _allow_parallel_strategy_signals(self) -> bool:
+        return self._bool_param("allow_parallel_strategy_signals")
 
     def _signal_expiry(self) -> str:
-        return str(get_param("signal_expiry", "1M")).upper()
+        return str(get_param("signal_expiry")).upper()
 
-    def reset_runtime_state(self) -> None:
+    def _empty_sr_context(self) -> dict[str, Any]:
+        return {
+            "state": "OFF",
+            "support_distance_points": None,
+            "resistance_distance_points": None,
+            "support_trigger_price": None,
+            "resistance_trigger_price": None,
+            "nearest_support_price": None,
+            "nearest_resistance_price": None,
+            "support_reference_source": "NONE",
+            "resistance_reference_source": "NONE",
+            "in_support_zone": False,
+            "in_resistance_zone": False,
+            "leaving_support": False,
+            "leaving_resistance": False,
+            "breaking_support": False,
+            "breaking_resistance": False,
+        }
+
+    def _create_trade_executor(self) -> TradeExecutor:
+        return TradeExecutor(
+            mode=str(get_param("executor_mode")).lower(),
+            dry_run=self._bool_param("executor_dry_run"),
+            result_callback=self.on_trade_executor_result,
+        )
+
+    def _maybe_apply_config_reload(self) -> None:
+        CONFIG_STORE.get()
+        generation = CONFIG_STORE.reload_generation()
+        if generation == self._config_generation:
+            return
+
+        changed_fields = set(CONFIG_STORE.last_changed_fields())
+        self._config_generation = generation
+        if not changed_fields:
+            return
+
+        preview = ", ".join(sorted(changed_fields))
+        print(c(f"[CONFIG APPLY] {preview}", Ansi.BRIGHT_BLUE))
+
+        reconnect_notice = changed_fields & CONFIG_RECONNECT_RECOMMENDED_FIELDS
+        with self._runtime_lock:
+            if changed_fields & CONFIG_EXECUTOR_REBUILD_FIELDS:
+                pending_jobs = 0
+                try:
+                    pending_jobs = self.trade_executor._task_queue.qsize()
+                except Exception:
+                    pending_jobs = 0
+
+                if pending_jobs > 0:
+                    print(c(
+                        f"[CONFIG NOTICE] dropping {pending_jobs} queued trade(s) during executor reload",
+                        Ansi.YELLOW,
+                    ))
+
+                try:
+                    self.trade_executor.close()
+                except Exception as exc:
+                    print(c(f"[EXECUTOR RELOAD WARN] {exc}", Ansi.YELLOW))
+
+                self.trade_executor = self._create_trade_executor()
+                print(c(
+                    f"[CONFIG APPLY] trade_executor -> mode={self.trade_executor.mode} | "
+                    f"queue={self.trade_executor._task_queue.maxsize}",
+                    Ansi.BRIGHT_BLUE,
+                ))
+
+        if reconnect_notice:
+            notice = ", ".join(sorted(reconnect_notice))
+            print(c(
+                f"[CONFIG NOTICE] reconnect recommended after: {notice} | "
+                f"in-memory candle history keeps the old bucket shape",
+                Ansi.YELLOW,
+            ))
+
+    def reset_stream_state(self) -> None:
         with self._runtime_lock:
             self.assets.clear()
             self.socket_urls.clear()
@@ -2099,74 +985,14 @@ class DevToolsSocketSniffer:
             self.last_status_ts.clear()
 
     def clear_asset_status(self, asset: str) -> None:
+        asset = normalize_asset_symbol(asset)
         self.last_status_lines.pop(asset, None)
         self.last_status_ts.pop(asset, None)
-
-    def log_event(self, event_type: str, payload: dict[str, Any]) -> None:
-        if not event_log_enabled():
-            return
-        try:
-            self.runtime_store.append_event(event_type, payload)
-        except Exception:
-            pass
-
-    def _restore_asset_runtime(self, asset: str, runtime: AssetRuntime) -> None:
-        if not persist_runtime_state_enabled():
-            return
-
-        payload = self.runtime_store.load_asset_state(asset)
-        if not payload:
-            return
-
-        schema_version = int(payload.get("schema_version", 0) or 0) if isinstance(payload, dict) else 0
-        if schema_version != RUNTIME_STATE_SCHEMA_VERSION:
-            print(c(
-                f"[RESTORE SKIP] {asset} -> stale runtime state schema v{schema_version}",
-                Ansi.YELLOW,
-            ))
-            return
-
-        restored_candles = runtime.engine.restore_state(payload)
-        runtime.restored_from_disk = restored_candles > 0 or runtime.engine.current_candle is not None
-
-        if runtime.restored_from_disk:
-            self.rebuild_runtime_from_history(runtime)
-            print(c(
-                f"[RESTORE] {asset} -> candles={len(runtime.engine.closed_candle_history)} | "
-                f"current={'YES' if runtime.engine.current_candle is not None else 'NO'}",
-                Ansi.BLUE,
-            ))
-            self.log_event(
-                "runtime_restored",
-                {
-                    "asset": asset,
-                    "candles": len(runtime.engine.closed_candle_history),
-                    "has_current": runtime.engine.current_candle is not None,
-                },
-            )
-
-    def _persist_asset_runtime(self, asset: str, runtime: AssetRuntime, force: bool = False) -> None:
-        if not persist_runtime_state_enabled():
-            return
-
-        now = time.time()
-        if not force and (now - runtime.last_persist_wall_ts) < state_flush_interval_seconds():
-            return
-
-        state = runtime.engine.export_state(persisted_candle_limit())
-        state["history_loaded"] = runtime.history_loaded
-        state["data_loaded"] = runtime.data_loaded
-        state["active_session_id"] = runtime.active_session_id
-
-        try:
-            self.runtime_store.save_asset_state(asset, state)
-            runtime.last_persist_wall_ts = now
-        except Exception as exc:
-            print(c(f"[STATE SAVE ERROR] {asset} | {exc}", Ansi.BRIGHT_RED))
 
     def _heartbeat_loop(self) -> None:
         while not self._heartbeat_stop.is_set():
             try:
+                self._maybe_apply_config_reload()
                 with self._runtime_lock:
                     assets = list(self.assets.items())
 
@@ -2176,26 +1002,31 @@ class DevToolsSocketSniffer:
                         for candle in closed_candles:
                             self._handle_closed_candle(asset, runtime, candle, source="heartbeat")
                         self.maybe_print_status(asset)
-                        self._persist_asset_runtime(asset, runtime)
             except Exception as exc:
                 print(c(f"[HEARTBEAT ERROR] {exc}", Ansi.BRIGHT_RED))
 
             self._heartbeat_stop.wait(0.10)
 
     def get_asset_runtime(self, asset: str) -> AssetRuntime:
+        asset = normalize_asset_symbol(asset)
         with self._runtime_lock:
             runtime = self.assets.get(asset)
             if runtime is None:
                 runtime = AssetRuntime(
                     engine=CandleEngine(asset),
                     trend=TrendEngine(asset),
-                    sr=SREngine(asset),
+                    sr=SREngine(asset) if self._sr_enabled() else None,
                 )
                 self.assets[asset] = runtime
-                self._restore_asset_runtime(asset, runtime)
+            elif self._sr_enabled() and runtime.sr is None:
+                runtime.sr = SREngine(asset)
+                runtime.sr.rebuild_from_history(runtime.engine.closed_candle_history)
+            elif not self._sr_enabled() and runtime.sr is not None:
+                runtime.sr = None
             return runtime
 
     def begin_asset_session(self, asset: str, session_id: int) -> AssetRuntime:
+        asset = normalize_asset_symbol(asset)
         with self._runtime_lock:
             runtime = self.get_asset_runtime(asset)
 
@@ -2227,16 +1058,20 @@ class DevToolsSocketSniffer:
         return any(hint in lowered for hint in MARKET_SOCKET_HINTS)
 
     def maybe_print_status(self, asset: str) -> None:
+        asset = normalize_asset_symbol(asset)
         runtime = self.get_asset_runtime(asset)
         candle_status = runtime.engine.status_line()
         trend_status = runtime.trend.status_line(runtime.engine.last_price)
         status = f"{candle_status} | {trend_status}"
+        if runtime.sr is not None:
+            sr_status = runtime.sr.status_line(runtime.engine.last_price)
+            status = f"{status} | {sr_status}"
 
         now = time.time()
         last_line = self.last_status_lines.get(asset, "")
         last_ts = self.last_status_ts.get(asset, 0.0)
 
-        if status != last_line or (now - last_ts) >= status_print_interval_seconds():
+        if status != last_line or (now - last_ts) >= STATUS_PRINT_INTERVAL_SECONDS:
             print(f"[LIVE] {status}")
             self.last_status_lines[asset] = status
             self.last_status_ts[asset] = now
@@ -2261,44 +1096,7 @@ class DevToolsSocketSniffer:
         )
 
     def print_trend_snapshot(self, asset: str, runtime: AssetRuntime) -> None:
-        snapshot = runtime.trend.current_snapshot
-        if snapshot is None:
-            return
-
-        if snapshot.mode == "UPTREND":
-            mode_color = Ansi.BRIGHT_GREEN
-        elif snapshot.mode == "DOWNTREND":
-            mode_color = Ansi.BRIGHT_RED
-        elif snapshot.mode == "RANGE":
-            mode_color = Ansi.BRIGHT_YELLOW
-        else:
-            mode_color = Ansi.DIM + Ansi.WHITE
-
-        phase_color = Ansi.BRIGHT_CYAN
-        if snapshot.phase == "DISPLACEMENT":
-            phase_color = Ansi.BRIGHT_MAGENTA
-        elif snapshot.phase in ("CONFIRMED", "RESUMPTION", "BREAKOUT"):
-            phase_color = Ansi.BRIGHT_GREEN
-        elif snapshot.phase in ("REACTION", "PULLBACK", "DEEP_RETEST", "RETEST"):
-            phase_color = Ansi.BRIGHT_YELLOW
-        elif snapshot.phase in ("RESET", "FAILED_DISPLACEMENT"):
-            phase_color = Ansi.BRIGHT_RED
-
-        shelf_text = "NONE"
-        shelf_color = Ansi.DIM + Ansi.WHITE
-        if snapshot.active_shelf_price is not None:
-            point_size = infer_price_step(runtime.engine.last_price or snapshot.active_shelf_price)
-            shelf_text = f"{snapshot.active_shelf_side}@{format_price(snapshot.active_shelf_price, point_size)}"
-            shelf_color = Ansi.BRIGHT_GREEN if snapshot.active_shelf_side == "BUY" else Ansi.BRIGHT_RED
-
-        print(
-            f"[TREND] {c(asset, Ansi.BRIGHT_CYAN)} | "
-            f"mode={c(snapshot.mode, mode_color)} | "
-            f"phase={c(snapshot.phase, phase_color)} | "
-            f"break={c(snapshot.last_break_direction, Ansi.BRIGHT_BLUE)} | "
-            f"shelf={c(shelf_text, shelf_color)} | "
-            f"disp={c('YES' if snapshot.displacement else 'NO', Ansi.BRIGHT_MAGENTA if snapshot.displacement else Ansi.DIM + Ansi.WHITE)}"
-        )
+        return
 
     def _flags_text(self, flags: dict[str, bool]) -> str:
         return (
@@ -2308,16 +1106,463 @@ class DevToolsSocketSniffer:
             f"/sr{int(flags.get('sell_reversal_ready', False))}"
         )
 
-    def _signal_setup_key(self, signal: Signal) -> str:
-        shelf_price = (
-            format_price(signal.shelf_price, infer_price_step(signal.price))
-            if signal.shelf_price is not None
-            else "-"
+    def _format_optional_price(self, value: Optional[float]) -> str:
+        if value is None:
+            return "-"
+        return format_price(value, infer_price_step(value))
+
+    def _format_ohlc_text(
+        self,
+        open_price: Optional[float],
+        high_price: Optional[float],
+        low_price: Optional[float],
+        close_price: Optional[float],
+    ) -> str:
+        anchor_price = first_not_none(close_price, high_price, low_price, open_price)
+        if anchor_price is None:
+            return "-/-/-/-"
+        step = infer_price_step(anchor_price)
+        parts: list[str] = []
+        for value in (open_price, high_price, low_price, close_price):
+            parts.append(format_price(value, step) if value is not None else "-")
+        return "/".join(parts)
+
+    def _build_signal_debug_context(
+        self,
+        candle: Candle,
+        context: dict[str, Any],
+        sr_context: dict[str, Any],
+        intent: SignalIntent,
+        sr_enabled: bool,
+    ) -> dict[str, Any]:
+        return {
+            "candle": {
+                "start_ts": candle.start_ts,
+                "open": candle.open,
+                "high": candle.high,
+                "low": candle.low,
+                "close": candle.close,
+            },
+            "intent": {
+                "entry_source": intent.entry_source,
+                "route_mode": intent.route_mode,
+                "route_reason": intent.route_reason,
+                "trigger_price": intent.trigger_price,
+                "sr_state": intent.sr_state,
+                "sr_reference_source": intent.sr_reference_source,
+            },
+            "trend": {
+                "swing_left_bars": trend_swing_left_bars(),
+                "swing_right_bars": trend_swing_right_bars(),
+                "raw_mode": str(context.get("raw_mode", "RANGE") or "RANGE"),
+                "mode": str(context.get("mode", "RANGE") or "RANGE"),
+                "phase": str(context.get("phase", "RANGE") or "RANGE"),
+                "trend_side": str(context.get("trend_side", "NONE") or "NONE"),
+                "last_break_direction": str(context.get("last_break_direction", "NONE") or "NONE"),
+                "break_event_direction": str(context.get("break_event_direction", "NONE") or "NONE"),
+                "break_event_price": to_float(context.get("break_event_price")),
+                "break_event_close_price": to_float(context.get("break_event_close_price")),
+                "break_event_swing_kind": str(context.get("break_event_swing_kind", "NONE") or "NONE"),
+                "high_trend": str(context.get("high_trend", "NONE") or "NONE"),
+                "low_trend": str(context.get("low_trend", "NONE") or "NONE"),
+                "last_swing_high": to_float(context.get("last_swing_high")),
+                "last_swing_low": to_float(context.get("last_swing_low")),
+                "active_level_side": str(context.get("active_shelf_side", "NONE") or "NONE"),
+                "active_level_price": to_float(context.get("active_shelf_price")),
+            },
+            "sr": {
+                "enabled": sr_enabled,
+                "swing_left_bars": sr_swing_left_bars() if sr_enabled else None,
+                "swing_right_bars": sr_swing_right_bars() if sr_enabled else None,
+                "state": str(sr_context.get("state", "OFF") or "OFF"),
+                "support_trigger_price": to_float(sr_context.get("support_trigger_price")),
+                "resistance_trigger_price": to_float(sr_context.get("resistance_trigger_price")),
+                "nearest_support_price": to_float(sr_context.get("nearest_support_price")),
+                "nearest_resistance_price": to_float(sr_context.get("nearest_resistance_price")),
+                "support_reference_source": str(sr_context.get("support_reference_source", "NONE") or "NONE"),
+                "resistance_reference_source": str(sr_context.get("resistance_reference_source", "NONE") or "NONE"),
+                "in_support_zone": bool(sr_context.get("in_support_zone")),
+                "in_resistance_zone": bool(sr_context.get("in_resistance_zone")),
+                "breaking_support": bool(sr_context.get("breaking_support")),
+                "breaking_resistance": bool(sr_context.get("breaking_resistance")),
+            },
+        }
+
+    def _signal_rule_text(
+        self,
+        signal: Signal,
+        intent: dict[str, Any],
+        trend: dict[str, Any],
+        sr: dict[str, Any],
+    ) -> str:
+        trigger_price = to_float(intent.get("trigger_price"))
+        trigger_text = self._format_optional_price(trigger_price)
+
+        if signal.entry_source == "TREND":
+            relation = "above" if signal.side == "BUY" else "below"
+            swing_kind = str(trend.get("break_event_swing_kind", "swing") or "swing").lower()
+            return (
+                f"{signal.reason} fired because the closed candle broke {relation} "
+                f"the prior {swing_kind} at {trigger_text} using trend L/R "
+                f"{trend.get('swing_left_bars', '-')} / {trend.get('swing_right_bars', '-')}."
+            )
+
+        if signal.route_mode == "SUPPORT":
+            return (
+                f"{signal.reason} fired because S/R marked support at {trigger_text} "
+                f"and the candle still closed at or above that trigger with S/R L/R "
+                f"{sr.get('swing_left_bars', '-')} / {sr.get('swing_right_bars', '-')}."
+            )
+
+        if signal.route_mode == "RESISTANCE":
+            return (
+                f"{signal.reason} fired because S/R marked resistance at {trigger_text} "
+                f"and the candle still closed at or below that trigger with S/R L/R "
+                f"{sr.get('swing_left_bars', '-')} / {sr.get('swing_right_bars', '-')}."
+            )
+
+        return (
+            f"{signal.reason} fired from the closed-candle snapshot captured at entry."
         )
-        leg_start_ts = int(signal.leg_start_ts or 0)
+
+    def _signal_reason_lines(self, signal: Signal) -> list[str]:
+        if not self._debug_reason_logging():
+            return []
+
+        debug = signal.debug_context if isinstance(signal.debug_context, dict) else {}
+        candle = debug.get("candle", {}) if isinstance(debug.get("candle"), dict) else {}
+        trend = debug.get("trend", {}) if isinstance(debug.get("trend"), dict) else {}
+        sr = debug.get("sr", {}) if isinstance(debug.get("sr"), dict) else {}
+        intent = debug.get("intent", {}) if isinstance(debug.get("intent"), dict) else {}
+
+        candle_bucket = int(to_float(candle.get("start_ts")) or signal.candle_start_ts)
+        candle_ohlc = self._format_ohlc_text(
+            to_float(candle.get("open")),
+            to_float(candle.get("high")),
+            to_float(candle.get("low")),
+            to_float(candle.get("close")),
+        )
+
+        trend_bits = [
+            f"L/R={trend.get('swing_left_bars', '-')}/{trend.get('swing_right_bars', '-')}",
+            f"raw={trend.get('raw_mode', 'RANGE')}",
+            f"phase={trend.get('phase', signal.phase)}",
+            f"bias={trend.get('trend_side', 'NONE')}",
+            f"last_break={trend.get('last_break_direction', 'NONE')}",
+            (
+                "evt="
+                f"{trend.get('break_event_direction', 'NONE')}@"
+                f"{self._format_optional_price(to_float(trend.get('break_event_price')))}"
+            ),
+            (
+                "swings="
+                f"H{self._format_optional_price(to_float(trend.get('last_swing_high')))}"
+                f"/L{self._format_optional_price(to_float(trend.get('last_swing_low')))}"
+            ),
+            (
+                "active="
+                f"{trend.get('active_level_side', 'NONE')}@"
+                f"{self._format_optional_price(to_float(trend.get('active_level_price')))}"
+            ),
+        ]
+
+        lines = [
+            f"[WHY] close_bucket={candle_bucket} | ohlc={candle_ohlc}",
+            f"[WHY] trend {' | '.join(trend_bits)}",
+        ]
+
+        if bool(sr.get("enabled")):
+            sr_bits = [
+                f"L/R={sr.get('swing_left_bars', '-')}/{sr.get('swing_right_bars', '-')}",
+                f"state={sr.get('state', 'OFF')}",
+                f"in_support={int(bool(sr.get('in_support_zone')))}",
+                f"in_resistance={int(bool(sr.get('in_resistance_zone')))}",
+                (
+                    "support="
+                    f"{self._format_optional_price(to_float(sr.get('support_trigger_price')))}"
+                    f"({sr.get('support_reference_source', 'NONE')})"
+                ),
+                (
+                    "resistance="
+                    f"{self._format_optional_price(to_float(sr.get('resistance_trigger_price')))}"
+                    f"({sr.get('resistance_reference_source', 'NONE')})"
+                ),
+            ]
+            lines.append(f"[WHY] sr {' | '.join(sr_bits)}")
+        else:
+            lines.append("[WHY] sr OFF")
+
+        lines.append(f"[WHY] {self._signal_rule_text(signal, intent, trend, sr)}")
+        return lines
+
+    def _result_reason_text(
+        self,
+        audit: PendingTradeAudit,
+        outcome: str,
+        exit_price: float,
+        step: float,
+        move_points: float,
+    ) -> str:
+        debug = audit.debug_context if isinstance(audit.debug_context, dict) else {}
+        trend = debug.get("trend", {}) if isinstance(debug.get("trend"), dict) else {}
+        sr = debug.get("sr", {}) if isinstance(debug.get("sr"), dict) else {}
+        intent = debug.get("intent", {}) if isinstance(debug.get("intent"), dict) else {}
+
+        trigger_price = to_float(intent.get("trigger_price"))
+        if trigger_price is None or step <= 0.0:
+            return (
+                f"{outcome.lower()} on the candle-close proxy because expiry finished "
+                f"{move_points:+.1f}pt from entry."
+            )
+
+        raw_trigger_delta_points = (exit_price - trigger_price) / step
+        if audit.executed_side == "BUY":
+            trigger_side_text = (
+                f"{abs(raw_trigger_delta_points):.1f}pt "
+                f"{'above' if raw_trigger_delta_points >= 0 else 'below'} trigger "
+                f"{format_price(trigger_price, step)}"
+            )
+        else:
+            trigger_side_text = (
+                f"{abs(raw_trigger_delta_points):.1f}pt "
+                f"{'below' if raw_trigger_delta_points <= 0 else 'above'} trigger "
+                f"{format_price(trigger_price, step)}"
+            )
+
+        if audit.entry_source == "TREND":
+            trend_lr = (
+                f"L{trend.get('swing_left_bars', '-')}/R{trend.get('swing_right_bars', '-')}"
+            )
+            if outcome == "WIN":
+                return (
+                    f"trend breakout win on the candle-close proxy because expiry finished "
+                    f"{move_points:+.1f}pt from entry and {trigger_side_text}; the {trend_lr} "
+                    f"break held into proxy expiry."
+                )
+            if outcome == "LOSS":
+                return (
+                    f"trend breakout loss on the candle-close proxy because expiry finished "
+                    f"{move_points:+.1f}pt from entry and {trigger_side_text}; the {trend_lr} "
+                    f"break failed back through the same swing level."
+                )
+            return (
+                f"trend breakout draw on the candle-close proxy because expiry finished "
+                f"flat from entry while ending {trigger_side_text}."
+            )
+
+        sr_lr = f"L{sr.get('swing_left_bars', '-')}/R{sr.get('swing_right_bars', '-')}"
+        if audit.route_mode == "SUPPORT":
+            if outcome == "WIN":
+                return (
+                    f"support fade win on the candle-close proxy because expiry stayed "
+                    f"{trigger_side_text}; the {sr_lr} support level held."
+                )
+            if outcome == "LOSS":
+                return (
+                    f"support fade loss on the candle-close proxy because expiry ended "
+                    f"{trigger_side_text}; the {sr_lr} support level failed."
+                )
+            return (
+                f"support fade draw on the candle-close proxy because expiry finished "
+                f"flat from entry while ending {trigger_side_text}."
+            )
+
+        if audit.route_mode == "RESISTANCE":
+            if outcome == "WIN":
+                return (
+                    f"resistance fade win on the candle-close proxy because expiry stayed "
+                    f"{trigger_side_text}; the {sr_lr} resistance level held."
+                )
+            if outcome == "LOSS":
+                return (
+                    f"resistance fade loss on the candle-close proxy because expiry ended "
+                    f"{trigger_side_text}; the {sr_lr} resistance level failed."
+                )
+            return (
+                f"resistance fade draw on the candle-close proxy because expiry finished "
+                f"flat from entry while ending {trigger_side_text}."
+            )
+
+        return (
+            f"{outcome.lower()} on the candle-close proxy because expiry finished "
+            f"{move_points:+.1f}pt from entry and ended {trigger_side_text}."
+        )
+
+    def _result_reason_lines(
+        self,
+        audit: PendingTradeAudit,
+        candle: Candle,
+        exit_price: float,
+        step: float,
+        move_points: float,
+        outcome: str,
+    ) -> list[str]:
+        if not self._debug_reason_logging():
+            return []
+
+        debug = audit.debug_context if isinstance(audit.debug_context, dict) else {}
+        entry_candle = debug.get("candle", {}) if isinstance(debug.get("candle"), dict) else {}
+        trend = debug.get("trend", {}) if isinstance(debug.get("trend"), dict) else {}
+        sr = debug.get("sr", {}) if isinstance(debug.get("sr"), dict) else {}
+
+        entry_bucket = int(to_float(entry_candle.get("start_ts")) or 0)
+        entry_ohlc = self._format_ohlc_text(
+            to_float(entry_candle.get("open")),
+            to_float(entry_candle.get("high")),
+            to_float(entry_candle.get("low")),
+            to_float(entry_candle.get("close")),
+        )
+
+        trend_bits = [
+            f"L/R={trend.get('swing_left_bars', '-')}/{trend.get('swing_right_bars', '-')}",
+            f"raw={trend.get('raw_mode', 'RANGE')}",
+            f"phase={trend.get('phase', 'RANGE')}",
+            f"bias={trend.get('trend_side', 'NONE')}",
+            f"last_break={trend.get('last_break_direction', 'NONE')}",
+            (
+                "swings="
+                f"H{self._format_optional_price(to_float(trend.get('last_swing_high')))}"
+                f"/L{self._format_optional_price(to_float(trend.get('last_swing_low')))}"
+            ),
+        ]
+
+        lines = [
+            (
+                f"[WHY] entry_bucket={entry_bucket} | entry_ohlc={entry_ohlc} | "
+                f"resolve_bucket={int(candle.start_ts)} | proxy_close={format_price(exit_price, step)}"
+            ),
+            f"[WHY] trend {' | '.join(trend_bits)}",
+        ]
+
+        if bool(sr.get("enabled")):
+            sr_bits = [
+                f"L/R={sr.get('swing_left_bars', '-')}/{sr.get('swing_right_bars', '-')}",
+                f"state={sr.get('state', 'OFF')}",
+                (
+                    "support="
+                    f"{self._format_optional_price(to_float(sr.get('support_trigger_price')))}"
+                    f"({sr.get('support_reference_source', 'NONE')})"
+                ),
+                (
+                    "resistance="
+                    f"{self._format_optional_price(to_float(sr.get('resistance_trigger_price')))}"
+                    f"({sr.get('resistance_reference_source', 'NONE')})"
+                ),
+            ]
+            lines.append(f"[WHY] sr {' | '.join(sr_bits)}")
+        else:
+            lines.append("[WHY] sr OFF")
+
+        lines.append(
+            f"[WHY] {self._result_reason_text(audit, outcome, exit_price, step, move_points)}"
+        )
+        return lines
+
+    def _leg_window_text(self) -> str:
+        return "off"
+
+    def _collect_signal_intents(
+        self,
+        asset: str,
+        candle: Candle,
+        runtime: AssetRuntime,
+        flags: dict[str, bool],
+        context: dict[str, Any],
+        sr_context: dict[str, Any],
+    ) -> list[SignalIntent]:
+        intents: list[SignalIntent] = []
+        mode = str(context.get("mode", "RANGE") or "RANGE")
+        allow_parallel = self._allow_parallel_strategy_signals()
+
+        if runtime.sr is not None:
+            sr_intent = self._sr_signal_intent(
+                candle,
+                sr_context,
+                mode=mode,
+                allow_trend_mode=allow_parallel,
+            )
+            if sr_intent is not None:
+                if not allow_parallel:
+                    return [sr_intent]
+                intents.append(sr_intent)
+
+        if mode == "TREND":
+            trend_intent = self._trend_signal_intent(asset, candle, runtime, flags, context)
+            if trend_intent is not None:
+                intents.append(trend_intent)
+
+        return intents
+
+    def _evaluate_signal_tracking(
+        self,
+        runtime: AssetRuntime,
+        signal: Signal,
+    ) -> SignalTrackingDecision:
+        signal_key = self._signal_key(signal)
+        signal_track_key = self._signal_track_key(signal)
+        setup_key = self._signal_setup_key(signal)
+
+        if runtime.last_signal_keys_by_track.get(signal_track_key) == signal_key:
+            return SignalTrackingDecision(
+                allowed=False,
+                signal_key=signal_key,
+                signal_track_key=signal_track_key,
+                setup_key=setup_key,
+                reason="duplicate_signal_key",
+            )
+
+        return SignalTrackingDecision(
+            allowed=True,
+            signal_key=signal_key,
+            signal_track_key=signal_track_key,
+            setup_key=setup_key,
+        )
+
+    def _remember_signal_tracking(
+        self,
+        runtime: AssetRuntime,
+        signal: Signal,
+        decision: SignalTrackingDecision,
+    ) -> None:
+        runtime.last_signal_key = decision.signal_key
+        runtime.last_signal_setup_key = decision.setup_key
+        runtime.last_signal_setup_ts = signal.candle_start_ts
+        runtime.last_signal_keys_by_track[decision.signal_track_key] = decision.signal_key
+
+    def _print_signal_tracking_skip(
+        self,
+        signal: Signal,
+        decision: SignalTrackingDecision,
+    ) -> None:
+        suffix = ""
+        if decision.elapsed_candles is not None and decision.cooldown_candles is not None:
+            suffix = f" | elapsed={decision.elapsed_candles}/{decision.cooldown_candles} candles"
+        print(c(
+            f"[SIGNAL SKIP] {signal.asset} | src={signal.entry_source} | "
+            f"setup={signal.reason} | reason={decision.reason}{suffix}",
+            Ansi.YELLOW,
+        ))
+
+    def _dispatch_signal(
+        self,
+        asset: str,
+        runtime: AssetRuntime,
+        signal: Signal,
+    ) -> None:
+        if not self._execution_enabled():
+            print(c(
+                f"[TRADE SKIP] {asset} | execution disabled | "
+                f"src={signal.entry_source} | setup={signal.reason}",
+                Ansi.YELLOW,
+            ))
+            return
+
+        self._queue_signal(signal)
+
+    def _signal_setup_key(self, signal: Signal) -> str:
         return (
             f"{signal.asset}|{signal.side}|{signal.entry_source}|{signal.reason}|"
-            f"{signal.sr_reference_source}|{signal.shelf_side}|{shelf_price}|{leg_start_ts}"
+            f"{signal.sr_reference_source}"
         )
 
     def _print_signal_block(self, message: str) -> None:
@@ -2330,77 +1575,27 @@ class DevToolsSocketSniffer:
 
     def print_signal(self, signal: Signal) -> None:
         side_color = Ansi.BRIGHT_GREEN if signal.side == "BUY" else Ansi.BRIGHT_RED
-        reason_color = (
-            Ansi.BRIGHT_MAGENTA if signal.entry_source == "SR_REVERSAL"
-            else Ansi.BRIGHT_GREEN if "CONTINUATION" in signal.entry_source
-            else Ansi.BRIGHT_CYAN
-        )
-        route_color = (
-            Ansi.BRIGHT_MAGENTA if signal.route_mode in ("INVERSE_LOGIC", "SR_REVERSAL")
-            else Ansi.BRIGHT_GREEN if signal.route_mode in ("TREND_CONTINUATION", "REGULAR_CONTINUATION", "BREAK_CONTINUATION", "BREAK_RETEST_CONTINUATION")
-            else Ansi.BRIGHT_YELLOW
-        )
-        shelf_color = (
-            Ansi.BRIGHT_GREEN if signal.shelf_side == "BUY"
-            else Ansi.BRIGHT_RED if signal.shelf_side == "SELL"
-            else Ansi.DIM + Ansi.WHITE
-        )
-        shelf_text = (
-            f"{signal.shelf_side}@{format_price(signal.shelf_price, infer_price_step(signal.price))}"
-            if signal.shelf_price is not None
-            else "NONE"
-        )
-        leg_color = Ansi.BRIGHT_GREEN if signal.leg_direction == "UP" else Ansi.BRIGHT_RED
-        leg_text = f"{signal.leg_direction}:{signal.leg_points:.1f}pt"
-        sr_bits: list[str] = [f"state={signal.sr_state}"]
-        if signal.sr_reference_source != "NONE":
-            sr_bits.append(f"src={signal.sr_reference_source}")
-        if signal.trigger_price is not None:
-            sr_bits.append(f"trig={format_price(signal.trigger_price, infer_price_step(signal.trigger_price))}")
-        if signal.support_distance_points is not None:
-            sr_bits.append(f"dSup={signal.support_distance_points:.1f}")
-        if signal.resistance_distance_points is not None:
-            sr_bits.append(f"dRes={signal.resistance_distance_points:.1f}")
-        self._print_signal_block(
+        details = (
             f"[ENTRY] {c(signal.side, side_color)} | "
             f"{c(signal.asset, Ansi.BRIGHT_CYAN)} | "
             f"expiry={c(signal.expiry, Ansi.BRIGHT_YELLOW)} | "
-            f"src={c(signal.entry_source, reason_color)} | "
-            f"setup={c(signal.reason, reason_color)} | "
-            f"base={c(signal.base_side, Ansi.BRIGHT_GREEN if signal.base_side == 'BUY' else Ansi.BRIGHT_RED)} | "
-            f"route={c(signal.route_mode, route_color)} | "
-            f"mode={c(signal.mode, side_color)} | "
-            f"phase={c(signal.phase, Ansi.BRIGHT_CYAN)} | "
-            f"break={c(signal.last_break_direction, Ansi.BRIGHT_BLUE)} | "
-            f"leg={c(leg_text, leg_color)} | "
-            f"shelf={c(shelf_text, shelf_color)} | "
-            f"sr={c(','.join(sr_bits), Ansi.BRIGHT_YELLOW)} | "
-            f"pb={c(f'{signal.pullback_ratio:.2f}', Ansi.BRIGHT_YELLOW)} | "
-            f"flags={c(self._flags_text(signal.flags), Ansi.BRIGHT_CYAN)}"
+            f"type={c(signal.entry_source, Ansi.BRIGHT_CYAN)} | "
+            f"setup={c(signal.reason, Ansi.BRIGHT_CYAN)} | "
+            f"mode={c(signal.mode, Ansi.BRIGHT_YELLOW)} | "
+            f"phase={c(signal.phase, Ansi.BRIGHT_YELLOW)} | "
+            f"trend_break={c(signal.last_break_direction, Ansi.BRIGHT_BLUE)}"
         )
-
-    def print_sr_reversal_arm(self, signal: Signal) -> None:
-        if signal.trigger_price is None:
-            return
-        trigger_color = Ansi.BRIGHT_GREEN if signal.side == "BUY" else Ansi.BRIGHT_RED
-        self._print_signal_block(
-            f"[ARM] {c(signal.side, trigger_color)} {c(signal.asset, Ansi.BRIGHT_CYAN)} | "
-            f"src={c(signal.entry_source, Ansi.BRIGHT_MAGENTA)} | "
-            f"state={c(signal.sr_state, Ansi.BRIGHT_YELLOW)} | "
-            f"trig={c(format_price(signal.trigger_price, infer_price_step(signal.trigger_price)), trigger_color)}"
-        )
-
-    def print_sr_reversal_trigger(self, signal: Signal, live_price: float) -> None:
-        if signal.trigger_price is None:
-            return
-        trigger_color = Ansi.BRIGHT_GREEN if signal.side == "BUY" else Ansi.BRIGHT_RED
-        point_size = infer_price_step(signal.trigger_price)
-        self._print_signal_block(
-            f"[ARM FIRE] {c(signal.side, trigger_color)} {c(signal.asset, Ansi.BRIGHT_CYAN)} | "
-            f"live={c(format_price(live_price, point_size), trigger_color)} | "
-            f"trig={c(format_price(signal.trigger_price, point_size), trigger_color)} | "
-            f"src={c(signal.entry_source, Ansi.BRIGHT_MAGENTA)}"
-        )
+        if signal.trigger_price is not None:
+            details += (
+                f" | trig={c(format_price(signal.trigger_price, infer_price_step(signal.trigger_price)), Ansi.BRIGHT_YELLOW)}"
+            )
+        if signal.sr_state not in {"OFF", "NONE", "UNKNOWN"}:
+            sr_bits: list[str] = [f"state={signal.sr_state}"]
+            if signal.sr_reference_source != "NONE":
+                sr_bits.append(f"src={signal.sr_reference_source}")
+            details += f" | sr={c(','.join(sr_bits), Ansi.BRIGHT_YELLOW)}"
+        reason_lines = self._signal_reason_lines(signal)
+        self._print_signal_block("\n".join([details, *reason_lines]))
 
     def print_trade_queue_result(
         self,
@@ -2410,27 +1605,15 @@ class DevToolsSocketSniffer:
         copy_total: int = 1,
     ) -> None:
         copy_text = f"copy={copy_index}/{copy_total} | " if copy_total > 1 else ""
-        route_queue_color = (
-            Ansi.BRIGHT_MAGENTA if signal.route_mode in ("INVERSE_LOGIC", "SR_REVERSAL")
-            else Ansi.BRIGHT_GREEN if signal.route_mode in ("TREND_CONTINUATION", "REGULAR_CONTINUATION", "BREAK_CONTINUATION", "BREAK_RETEST_CONTINUATION")
-            else Ansi.BRIGHT_YELLOW
-        )
-        setup_queue_color = (
-            Ansi.BRIGHT_MAGENTA if signal.entry_source == "SR_REVERSAL"
-            else Ansi.BRIGHT_GREEN if "CONTINUATION" in signal.entry_source
-            else Ansi.BRIGHT_CYAN
-        )
         if result.get("ok") and result.get("queued"):
             self._print_signal_block(
                 f"[QUEUE] {c('#' + str(result.get('job_id', '-')), Ansi.BRIGHT_BLUE)} | "
                 f"{c(signal.side, Ansi.BRIGHT_GREEN if signal.side == 'BUY' else Ansi.BRIGHT_RED)} "
                 f"{c(signal.asset, Ansi.BRIGHT_CYAN)} | "
                 f"{c(copy_text, Ansi.BRIGHT_MAGENTA) if copy_text else ''}"
-                f"route={c(signal.route_mode, route_queue_color)} | "
                 f"expiry={c(signal.expiry, Ansi.BRIGHT_YELLOW)} | "
-                f"src={c(signal.entry_source, setup_queue_color)} | "
-                f"setup={c(signal.reason, setup_queue_color)} | "
-                f"phase={c(signal.phase, Ansi.BRIGHT_CYAN)}"
+                f"type={c(signal.entry_source, Ansi.BRIGHT_CYAN)} | "
+                f"setup={c(signal.reason, Ansi.BRIGHT_CYAN)}"
             )
             return
 
@@ -2441,19 +1624,154 @@ class DevToolsSocketSniffer:
             f"stage={c(str(result.get('stage', 'queue')), Ansi.BRIGHT_RED)}"
         )
 
+    def _register_trade_audit(self, result: dict[str, Any], signal: dict[str, Any]) -> None:
+        if not result.get("ok"):
+            return
+
+        asset = normalize_asset_symbol(signal.get("asset", ""))
+        if not asset:
+            return
+
+        expiry = str(result.get("expiry") or signal.get("expiry", "") or "").strip().upper()
+        expiry_seconds = expiry_to_seconds(expiry)
+        if expiry_seconds is None:
+            return
+
+        runtime = self.get_asset_runtime(asset)
+        signal_price = to_float(signal.get("price"))
+        live_price = runtime.engine.last_price if runtime is not None else None
+        entry_price = live_price if live_price is not None else signal_price
+        entry_price_source = "live_tick_at_exec" if live_price is not None else "signal_close"
+        if entry_price is None:
+            return
+
+        side_result = result.get("side_result", {}) if isinstance(result.get("side_result"), dict) else {}
+        strategy_side = str(signal.get("side", result.get("side", "")) or "").strip().upper()
+        executed_side = str(side_result.get("mapped_side", strategy_side) or strategy_side).strip().upper()
+        if strategy_side not in {"BUY", "SELL"} or executed_side not in {"BUY", "SELL"}:
+            return
+
+        executed_at_ts = to_float(result.get("executed_at_ts")) or time.time()
+        runtime.pending_trade_audits.append(
+            PendingTradeAudit(
+                job_id=int(to_float(result.get("job_id")) or -1),
+                asset=asset,
+                strategy_side=strategy_side,
+                executed_side=executed_side,
+                expiry=expiry,
+                entry_price=float(entry_price),
+                resolve_after_ts=float(executed_at_ts) + expiry_seconds,
+                entry_source=str(signal.get("entry_source", "") or "").strip(),
+                route_mode=str(signal.get("route_mode", "") or "").strip(),
+                entry_price_source=entry_price_source,
+                signal_price=signal_price,
+                executed_at_ts=executed_at_ts,
+                copy_index=int(to_float(signal.get("trade_copy_index")) or 1),
+                copy_total=int(to_float(signal.get("trade_copy_total")) or 1),
+                debug_context=dict(signal.get("debug_context", {}))
+                if isinstance(signal.get("debug_context"), dict)
+                else {},
+            )
+        )
+
+    def _resolve_trade_audits(self, asset: str, runtime: AssetRuntime, candle: Candle) -> None:
+        if not runtime.pending_trade_audits:
+            return
+
+        candle_close_ts = candle.start_ts + candle_seconds()
+        remaining: list[PendingTradeAudit] = []
+
+        for audit in runtime.pending_trade_audits:
+            if candle_close_ts + 1e-9 < audit.resolve_after_ts:
+                remaining.append(audit)
+                continue
+
+            step = infer_price_step(audit.entry_price or candle.close)
+            exit_price = candle.close
+            raw_move = exit_price - audit.entry_price
+            signed_move = raw_move if audit.executed_side == "BUY" else -raw_move
+            move_points = signed_move / step if step > 0 else signed_move
+
+            if abs(move_points) < 1e-9:
+                outcome = "DRAW"
+                outcome_color = Ansi.BRIGHT_YELLOW
+            elif move_points > 0:
+                outcome = "WIN"
+                outcome_color = Ansi.BRIGHT_GREEN
+            else:
+                outcome = "LOSS"
+                outcome_color = Ansi.BRIGHT_RED
+
+            detail_bits = [
+                f"strategy={audit.strategy_side}",
+                f"exec={audit.executed_side}",
+                f"entry={format_price(audit.entry_price, step)}",
+                f"exit={format_price(exit_price, step)}",
+                f"move={move_points:+.1f}pt",
+                "basis=candle_close_proxy",
+                f"entry_basis={audit.entry_price_source}",
+            ]
+            if audit.signal_price is not None and abs(audit.signal_price - audit.entry_price) >= step:
+                detail_bits.append(f"signal_close={format_price(audit.signal_price, step)}")
+            if audit.copy_total > 1:
+                detail_bits.append(f"copy={audit.copy_index}/{audit.copy_total}")
+            if audit.entry_source:
+                detail_bits.append(f"src={audit.entry_source}")
+            if audit.route_mode:
+                detail_bits.append(f"route={audit.route_mode}")
+
+            result_details = (
+                f"[RESULT] {c(outcome, outcome_color)} | "
+                f"{c('#' + str(audit.job_id), Ansi.BRIGHT_BLUE)} | "
+                f"{c(asset, Ansi.BRIGHT_CYAN)} | "
+                f"{c(audit.expiry, Ansi.BRIGHT_YELLOW)} | "
+                f"{c(', '.join(detail_bits), Ansi.WHITE)}"
+            )
+            reason_lines = self._result_reason_lines(
+                audit=audit,
+                candle=candle,
+                exit_price=exit_price,
+                step=step,
+                move_points=move_points,
+                outcome=outcome,
+            )
+            self._print_signal_block("\n".join([result_details, *reason_lines]))
+
+        runtime.pending_trade_audits = remaining
+
     def on_trade_executor_result(self, result: dict[str, Any], signal: dict[str, Any]) -> None:
         status_text = "EXEC OK" if result.get("ok") else "EXEC FAIL"
         status_color = Ansi.BRIGHT_GREEN if result.get("ok") else Ansi.BRIGHT_RED
         asset_result = result.get("asset_result", {}) if isinstance(result.get("asset_result"), dict) else {}
         expiry_result = result.get("expiry_result", {}) if isinstance(result.get("expiry_result"), dict) else {}
         amount_result = result.get("amount_result", {}) if isinstance(result.get("amount_result"), dict) else {}
+        side_result = result.get("side_result", {}) if isinstance(result.get("side_result"), dict) else {}
         action_bits: list[str] = []
+        target_expiry = str(result.get("expiry", signal.get("expiry", "-")) or "-")
         if asset_result:
             action_bits.append(f"asset={'switch' if asset_result.get('changed') else 'keep'}")
         if expiry_result:
-            action_bits.append(f"expiry={'set' if expiry_result.get('changed') else 'keep'}")
+            requested_expiry = str(expiry_result.get("requested_expiry", "") or "").strip()
+            resolved_expiry = str(expiry_result.get("resolved_expiry", "") or "").strip()
+            if requested_expiry and resolved_expiry and requested_expiry != resolved_expiry:
+                action_bits.append(f"expiry_req={requested_expiry}")
+                target_expiry = resolved_expiry
+            action_bits.append(f"expiry={'set' if expiry_result.get('changed') else 'keep'}:{target_expiry}")
+            current_expiry = str(expiry_result.get("current", "") or "").strip()
+            if current_expiry:
+                action_bits.append(f"expiry_ui={current_expiry}")
         if amount_result:
             action_bits.append(f"amount={'set' if amount_result.get('changed') else 'keep'}")
+        if side_result:
+            requested_side = str(side_result.get("requested_side", result.get("side", signal.get("side", "-"))) or "-")
+            mapped_side = str(side_result.get("mapped_side", requested_side) or requested_side)
+            action_bits.append(f"click={requested_side}->{mapped_side}")
+            selector = str(side_result.get("selector", "") or "").strip()
+            if selector:
+                action_bits.append(f"selector={selector}")
+            matched_text = str(side_result.get("matched_text", "") or "").strip()
+            if matched_text:
+                action_bits.append(f"ui={matched_text}")
         copy_index = int(to_float(signal.get("trade_copy_index")) or 1)
         copy_total = int(to_float(signal.get("trade_copy_total")) or 1)
         if copy_total > 1:
@@ -2464,6 +1782,16 @@ class DevToolsSocketSniffer:
         route_mode = str(signal.get("route_mode", "") or "").strip()
         if route_mode:
             action_bits.append(f"route={route_mode}")
+        if not result.get("ok"):
+            stage = str(result.get("stage", "") or "").strip()
+            reason = str(result.get("reason", "") or "").strip()
+            if stage:
+                action_bits.append(f"stage={stage}")
+            if reason:
+                action_bits.append(f"reason={reason}")
+            message = str(result.get("message", "") or "").strip()
+            if message:
+                action_bits.append(f"detail={message}")
 
         self._print_signal_block(
             f"[{status_text}] {c('#' + str(result.get('job_id', '-')), Ansi.BRIGHT_BLUE)} | "
@@ -2472,27 +1800,21 @@ class DevToolsSocketSniffer:
             f"age={c(str(result.get('queue_age_seconds', '-')) + 's', status_color)} | "
             f"{c(', '.join(action_bits) if action_bits else str(result.get('reason', 'done')), Ansi.WHITE)}"
         )
-        self.log_event(
-            "trade_execution",
-            {
-                "asset": str(result.get("asset", signal.get("asset", "-"))),
-                "side": str(result.get("side", signal.get("side", "-"))),
-                "expiry": str(result.get("expiry", signal.get("expiry", "-"))),
-                "ok": bool(result.get("ok")),
-                "queue_age_seconds": result.get("queue_age_seconds"),
-                "result": result,
-            },
-        )
+        self._register_trade_audit(result, signal)
 
     def rebuild_runtime_from_history(self, runtime: AssetRuntime) -> None:
         runtime.trend.rebuild_from_history(runtime.engine.closed_candle_history)
-        runtime.sr.rebuild_from_history(runtime.engine.closed_candle_history)
+        if runtime.sr is not None:
+            runtime.sr.rebuild_from_history(runtime.engine.closed_candle_history)
 
     def _sr_signal_intent(
         self,
+        candle: Candle,
         sr_context: dict[str, Any],
+        mode: str,
+        allow_trend_mode: bool = False,
     ) -> Optional[SignalIntent]:
-        if not get_bool_param("sr_signals_enabled", True):
+        if mode != "RANGE" and not allow_trend_mode:
             return None
 
         state = str(sr_context.get("state", "UNKNOWN") or "UNKNOWN")
@@ -2500,52 +1822,45 @@ class DevToolsSocketSniffer:
         resistance_source = str(sr_context.get("resistance_reference_source", "NONE") or "NONE")
         support_trigger_price = to_float(sr_context.get("support_trigger_price"))
         resistance_trigger_price = to_float(sr_context.get("resistance_trigger_price"))
+        in_support_zone = bool(sr_context.get("in_support_zone"))
+        in_resistance_zone = bool(sr_context.get("in_resistance_zone"))
 
-        if state in ("AT_FLIPPED_SUPPORT", "LEAVING_FLIPPED_SUPPORT") and get_bool_param("sr_allow_break_continuation", True):
+        if (
+            support_trigger_price is not None
+            and resistance_trigger_price is not None
+            and support_trigger_price >= resistance_trigger_price
+        ):
+            return None
+
+        if state == "AT_SUPPORT":
+            if not in_support_zone or support_trigger_price is None:
+                return None
+            if candle.close < support_trigger_price:
+                return None
             return SignalIntent(
                 side="BUY",
                 base_side="BUY",
-                reason="sr_break_retest_buy",
-                entry_source="SR_BREAK_RETEST_CONTINUATION",
-                route_mode="BREAK_RETEST_CONTINUATION",
-                route_reason="broken_resistance_retest_hold",
-                sr_state=state,
-                sr_reference_source=support_source,
-            )
-
-        if state in ("AT_FLIPPED_RESISTANCE", "LEAVING_FLIPPED_RESISTANCE") and get_bool_param("sr_allow_break_continuation", True):
-            return SignalIntent(
-                side="SELL",
-                base_side="SELL",
-                reason="sr_break_retest_sell",
-                entry_source="SR_BREAK_RETEST_CONTINUATION",
-                route_mode="BREAK_RETEST_CONTINUATION",
-                route_reason="broken_support_retest_hold",
-                sr_state=state,
-                sr_reference_source=resistance_source,
-            )
-
-        if state in ("AT_SUPPORT", "LEAVING_SUPPORT") and get_bool_param("sr_allow_inverse_logic", True):
-            return SignalIntent(
-                side="BUY",
-                base_side="SELL",
-                reason="sr_reversal_buy",
-                entry_source="SR_REVERSAL",
-                route_mode="SR_REVERSAL",
-                route_reason="sell_into_support",
+                reason="support_buy",
+                entry_source="SUPPORT_RESISTANCE",
+                route_mode="SUPPORT",
+                route_reason="support_touch",
                 sr_state=state,
                 sr_reference_source=support_source,
                 trigger_price=support_trigger_price,
             )
 
-        if state in ("AT_RESISTANCE", "LEAVING_RESISTANCE") and get_bool_param("sr_allow_inverse_logic", True):
+        if state == "AT_RESISTANCE":
+            if not in_resistance_zone or resistance_trigger_price is None:
+                return None
+            if candle.close > resistance_trigger_price:
+                return None
             return SignalIntent(
                 side="SELL",
-                base_side="BUY",
-                reason="sr_reversal_sell",
-                entry_source="SR_REVERSAL",
-                route_mode="SR_REVERSAL",
-                route_reason="buy_into_resistance",
+                base_side="SELL",
+                reason="resistance_sell",
+                entry_source="SUPPORT_RESISTANCE",
+                route_mode="RESISTANCE",
+                route_reason="resistance_touch",
                 sr_state=state,
                 sr_reference_source=resistance_source,
                 trigger_price=resistance_trigger_price,
@@ -2560,100 +1875,30 @@ class DevToolsSocketSniffer:
         runtime: AssetRuntime,
         flags: dict[str, bool],
         trend_context: dict[str, Any],
-        sr_context: dict[str, Any],
     ) -> Optional[SignalIntent]:
-        chosen: Optional[tuple[str, str]] = None
-        if flags.get("buy_continuation_ready"):
-            chosen = ("BUY", "trend_continuation_buy")
-        elif flags.get("sell_continuation_ready"):
-            chosen = ("SELL", "trend_continuation_sell")
+        _ = asset, candle, runtime, flags
 
-        if chosen is None:
+        break_event_direction = str(
+            trend_context.get("break_event_direction", "NONE") or "NONE"
+        ).upper()
+        if break_event_direction == "UP":
+            trend_side = "BUY"
+        elif break_event_direction == "DOWN":
+            trend_side = "SELL"
+        else:
             return None
 
-        base_side, reason = chosen
-        final_side = base_side
-        route_mode = "TREND_CONTINUATION"
-        route_reason = "independent_trend_lane"
-        if reverse_trade_side_enabled():
-            final_side = "SELL" if base_side == "BUY" else "BUY"
-            route_mode = "LEGACY_INVERSE"
-            route_reason = "reverse_trade_side"
-
-        reference_source = (
-            str(sr_context.get("support_reference_source", "NONE") or "NONE")
-            if final_side == "BUY"
-            else str(sr_context.get("resistance_reference_source", "NONE") or "NONE")
-        )
-        self.log_event(
-            "signal_router",
-            {
-                "asset": asset,
-                "bucket": int(candle.start_ts),
-                "base_side": base_side,
-                "final_side": final_side,
-                "allowed": True,
-                "reason": reason,
-                "route_mode": route_mode,
-                "route_reason": route_reason,
-                "sr_state": str(sr_context.get("state", "UNKNOWN") or "UNKNOWN"),
-                "trend_mode": trend_context.get("mode"),
-                "trend_phase": trend_context.get("phase"),
-                "sr_context": sr_context,
-            },
-        )
         return SignalIntent(
-            side=final_side,
-            base_side=base_side,
-            reason=reason,
-            entry_source="TREND_CONTINUATION",
-            route_mode=route_mode,
-            route_reason=route_reason,
-            sr_state=str(sr_context.get("state", "UNKNOWN") or "UNKNOWN"),
-            sr_reference_source=reference_source,
+            side=trend_side,
+            base_side=trend_side,
+            reason="trend_buy" if trend_side == "BUY" else "trend_sell",
+            entry_source="TREND",
+            route_mode="TREND",
+            route_reason="swing_break",
+            sr_state="OFF",
+            sr_reference_source="NONE",
+            trigger_price=to_float(trend_context.get("break_event_price")),
         )
-
-    def _route_signal_decision(
-        self,
-        asset: str,
-        candle: Candle,
-        runtime: AssetRuntime,
-        base_side: str,
-        reason: str,
-        trend_context: dict[str, Any],
-    ) -> Any:
-        sr_context = runtime.sr.execution_context()
-        decision = route_trade_signal(
-            base_side=base_side,
-            trend_context=trend_context,
-            sr_context=sr_context,
-            legacy_reverse_trade_side=reverse_trade_side_enabled(),
-        )
-        self.log_event(
-            "signal_router",
-            {
-                "asset": asset,
-                "bucket": int(candle.start_ts),
-                "base_side": base_side,
-                "final_side": decision.final_side,
-                "allowed": decision.allowed,
-                "reason": reason,
-                "route_mode": decision.route_mode,
-                "route_reason": decision.route_reason,
-                "sr_state": decision.sr_state,
-                "trend_mode": trend_context.get("mode"),
-                "trend_phase": trend_context.get("phase"),
-                "sr_context": sr_context,
-            },
-        )
-        if not decision.allowed and sr_router_log_decisions_enabled():
-            print(
-                f"[ROUTE SKIP] {c(asset, Ansi.BRIGHT_CYAN)} | "
-                f"base={c(base_side, Ansi.BRIGHT_GREEN if base_side == 'BUY' else Ansi.BRIGHT_RED)} | "
-                f"state={c(decision.sr_state, Ansi.BRIGHT_YELLOW)} | "
-                f"reason={c(decision.route_reason, Ansi.BRIGHT_RED)}"
-            )
-        return decision
 
     def _leg_points_from_context(self, context: dict[str, Any], fallback_price: float) -> float:
         leg_direction = str(context.get("leg_direction", "NONE") or "NONE").upper()
@@ -2677,67 +1922,17 @@ class DevToolsSocketSniffer:
 
         return max(0.0, move / point_size)
 
-    def _leg_points_allowed(self, leg_points: float) -> bool:
-        minimum = trend_min_leg_points()
-        maximum = trend_max_leg_points()
-        if minimum > 0.0 and maximum > 0.0 and maximum < minimum:
-            maximum = minimum
-
-        if minimum > 0.0 and leg_points < minimum:
-            return False
-
-        if maximum > 0.0 and leg_points > maximum:
-            return False
-
-        return True
-
     def _build_signal_from_intent(
         self,
         asset: str,
         candle: Candle,
         context: dict[str, Any],
         sr_context: dict[str, Any],
+        sr_enabled: bool,
         flags: dict[str, bool],
         intent: SignalIntent,
     ) -> Optional[Signal]:
         leg_points = self._leg_points_from_context(context, candle.close)
-
-        if intent.entry_source == "TREND_CONTINUATION" and not self._leg_points_allowed(leg_points):
-            self.log_event(
-                "signal_filtered_leg_points",
-                {
-                    "asset": asset,
-                    "side": intent.side,
-                    "base_side": intent.base_side,
-                    "entry_source": intent.entry_source,
-                    "phase": context.get("phase"),
-                    "reason": intent.reason,
-                    "leg_direction": context.get("leg_direction"),
-                    "leg_points": leg_points,
-                    "min_leg_points": trend_min_leg_points(),
-                    "max_leg_points": trend_max_leg_points(),
-                },
-            )
-            return None
-
-        if intent.entry_source != "TREND_CONTINUATION":
-            self.log_event(
-                "signal_router",
-                {
-                    "asset": asset,
-                    "bucket": int(candle.start_ts),
-                    "base_side": intent.base_side,
-                    "final_side": intent.side,
-                    "allowed": True,
-                    "reason": intent.reason,
-                    "route_mode": intent.route_mode,
-                    "route_reason": intent.route_reason,
-                    "sr_state": intent.sr_state,
-                    "trend_mode": context.get("mode"),
-                    "trend_phase": context.get("phase"),
-                    "sr_context": sr_context,
-                },
-            )
 
         return Signal(
             asset=asset,
@@ -2769,8 +1964,15 @@ class DevToolsSocketSniffer:
             resistance_distance_points=to_float(sr_context.get("resistance_distance_points")),
             nearest_support_price=to_float(sr_context.get("nearest_support_price")),
             nearest_resistance_price=to_float(sr_context.get("nearest_resistance_price")),
-            armed=intent.entry_source == "SR_REVERSAL",
+            armed=False,
             flags=flags,
+            debug_context=self._build_signal_debug_context(
+                candle=candle,
+                context=context,
+                sr_context=sr_context,
+                intent=intent,
+                sr_enabled=sr_enabled,
+            ),
         )
 
     def _build_signals_from_runtime(
@@ -2781,17 +1983,8 @@ class DevToolsSocketSniffer:
     ) -> list[Signal]:
         flags = runtime.trend.entry_flags()
         context = runtime.trend.execution_context()
-        sr_context = runtime.sr.execution_context()
-
-        intents: list[SignalIntent] = []
-
-        sr_intent = self._sr_signal_intent(sr_context)
-        if sr_intent is not None:
-            intents.append(sr_intent)
-
-        trend_intent = self._trend_signal_intent(asset, candle, runtime, flags, context, sr_context)
-        if trend_intent is not None:
-            intents.append(trend_intent)
+        sr_context = runtime.sr.execution_context() if runtime.sr is not None else self._empty_sr_context()
+        intents = self._collect_signal_intents(asset, candle, runtime, flags, context, sr_context)
 
         signals: list[Signal] = []
         for intent in intents:
@@ -2800,6 +1993,7 @@ class DevToolsSocketSniffer:
                 candle=candle,
                 context=context,
                 sr_context=sr_context,
+                sr_enabled=runtime.sr is not None,
                 flags=flags,
                 intent=intent,
             )
@@ -2816,102 +2010,10 @@ class DevToolsSocketSniffer:
     def _signal_track_key(self, signal: Signal) -> str:
         return f"{signal.asset}|{signal.entry_source}|{signal.reason}|{signal.side}"
 
-    def _release_signal_setup_cooldown(
-        self,
-        runtime: AssetRuntime,
-        setup_key: str,
-        candle_start_ts: float,
-    ) -> None:
-        stored_ts = runtime.last_signal_setup_ts_by_key.get(setup_key)
-        if stored_ts == candle_start_ts:
-            runtime.last_signal_setup_ts_by_key.pop(setup_key, None)
-
-    def _clear_pending_sr_reversal(
-        self,
-        asset: str,
-        runtime: AssetRuntime,
-        reason: str,
-        release_setup_cooldown: bool = False,
-    ) -> None:
-        pending = runtime.pending_sr_reversal
-        if pending is None:
-            return
-        if release_setup_cooldown:
-            self._release_signal_setup_cooldown(
-                runtime,
-                pending.setup_key,
-                pending.signal.candle_start_ts,
-            )
-        runtime.pending_sr_reversal = None
-        self.log_event(
-            "sr_reversal_arm_cleared",
-            {
-                "asset": asset,
-                "side": pending.signal.side,
-                "reason": reason,
-                "trigger_price": pending.signal.trigger_price,
-                "signal_bucket": int(pending.signal.candle_start_ts),
-            },
-        )
-
-    def _expire_pending_sr_reversal(
-        self,
-        asset: str,
-        runtime: AssetRuntime,
-        closed_candle_start_ts: float,
-    ) -> None:
-        pending = runtime.pending_sr_reversal
-        if pending is None:
-            return
-        if closed_candle_start_ts > pending.signal.candle_start_ts:
-            self._clear_pending_sr_reversal(
-                asset,
-                runtime,
-                reason="retest_window_closed",
-                release_setup_cooldown=True,
-            )
-
-    def _arm_sr_reversal(
-        self,
-        asset: str,
-        runtime: AssetRuntime,
-        signal: Signal,
-        setup_key: str,
-    ) -> None:
-        trigger_price = to_float(signal.trigger_price)
-        if trigger_price is None:
-            print(c(f"[ARM SKIP] {asset} | missing reversal trigger", Ansi.BRIGHT_RED))
-            self._release_signal_setup_cooldown(runtime, setup_key, signal.candle_start_ts)
-            self.log_event(
-                "sr_reversal_arm_skipped",
-                {
-                    "asset": asset,
-                    "side": signal.side,
-                    "reason": "missing_trigger_price",
-                    "signal_bucket": int(signal.candle_start_ts),
-                },
-            )
-            return
-
-        runtime.pending_sr_reversal = ArmedSRReversal(signal=signal, setup_key=setup_key)
-        self.print_sr_reversal_arm(signal)
-        self.log_event(
-            "sr_reversal_armed",
-            {
-                "asset": asset,
-                "side": signal.side,
-                "trigger_price": trigger_price,
-                "signal_bucket": int(signal.candle_start_ts),
-                "sr_state": signal.sr_state,
-                "sr_reference_source": signal.sr_reference_source,
-            },
-        )
-
     def _queue_signal(self, signal: Signal) -> None:
-        copies = trades_per_signal()
-
         try:
-            for copy_index in range(1, copies + 1):
+            copy_total = trades_per_signal()
+            for copy_index in range(1, copy_total + 1):
                 signal_payload = {
                     "asset": signal.asset,
                     "side": signal.side,
@@ -2921,7 +2023,7 @@ class DevToolsSocketSniffer:
                     "candle_start_ts": signal.candle_start_ts,
                     "reason": signal.reason,
                     "entry_source": signal.entry_source,
-                    "armed": signal.armed,
+                    "armed": False,
                     "mode": signal.mode,
                     "phase": signal.phase,
                     "route_mode": signal.route_mode,
@@ -2941,96 +2043,14 @@ class DevToolsSocketSniffer:
                     "nearest_support_price": signal.nearest_support_price,
                     "nearest_resistance_price": signal.nearest_resistance_price,
                     "flags": dict(signal.flags),
+                    "debug_context": dict(signal.debug_context),
                     "trade_copy_index": copy_index,
-                    "trade_copy_total": copies,
+                    "trade_copy_total": copy_total,
                 }
                 result = self.trade_executor.place_trade(signal_payload)
-                self.print_trade_queue_result(signal, result, copy_index=copy_index, copy_total=copies)
-                self.log_event(
-                    "trade_queue",
-                    {
-                        "asset": signal.asset,
-                        "side": signal.side,
-                        "expiry": signal.expiry,
-                        "reason": signal.reason,
-                        "entry_source": signal.entry_source,
-                        "phase": signal.phase,
-                        "route_mode": signal.route_mode,
-                        "route_reason": signal.route_reason,
-                        "sr_state": signal.sr_state,
-                        "sr_reference_source": signal.sr_reference_source,
-                        "trigger_price": signal.trigger_price,
-                        "leg_direction": signal.leg_direction,
-                        "leg_points": signal.leg_points,
-                        "trade_copy_index": copy_index,
-                        "trade_copy_total": copies,
-                        "queue_result": result,
-                    },
-                )
+                self.print_trade_queue_result(signal, result, copy_index=copy_index, copy_total=copy_total)
         except Exception as exc:
             print(c(f"[TRADE ERROR] {exc}", Ansi.BRIGHT_RED))
-
-    def maybe_execute_live_sr_reversal(
-        self,
-        asset: str,
-        runtime: AssetRuntime,
-        ts: float,
-        price: float,
-    ) -> None:
-        pending = runtime.pending_sr_reversal
-        if pending is None:
-            return
-
-        trigger_price = to_float(pending.signal.trigger_price)
-        if trigger_price is None:
-            self._clear_pending_sr_reversal(
-                asset,
-                runtime,
-                reason="missing_trigger_price",
-                release_setup_cooldown=True,
-            )
-            return
-
-        if pending.signal.side == "BUY":
-            trigger_hit = price <= trigger_price
-        else:
-            trigger_hit = price >= trigger_price
-
-        if not trigger_hit:
-            return
-
-        if not self._execution_enabled():
-            print(c("[TRADE SKIP] execution disabled", Ansi.YELLOW))
-            self._clear_pending_sr_reversal(
-                asset,
-                runtime,
-                reason="execution_disabled",
-                release_setup_cooldown=True,
-            )
-            return
-
-        current_candle = runtime.engine.current_candle
-        triggered_signal = replace(
-            pending.signal,
-            price=price,
-            candle_start_ts=current_candle.start_ts if current_candle is not None else pending.signal.candle_start_ts,
-            armed=False,
-        )
-        runtime.pending_sr_reversal = None
-        self.print_sr_reversal_trigger(triggered_signal, price)
-        self.log_event(
-            "sr_reversal_triggered",
-            {
-                "asset": asset,
-                "side": triggered_signal.side,
-                "price": price,
-                "trigger_price": trigger_price,
-                "tick_ts": ts,
-                "signal_bucket": int(pending.signal.candle_start_ts),
-                "trigger_bucket": int(triggered_signal.candle_start_ts),
-            },
-        )
-        self._queue_signal(triggered_signal)
 
     def maybe_execute_closed_candle_signal(
         self,
@@ -3038,43 +2058,16 @@ class DevToolsSocketSniffer:
         runtime: AssetRuntime,
         candle: Candle,
     ) -> None:
-        self._expire_pending_sr_reversal(asset, runtime, candle.start_ts)
         signals = self._build_signals_from_runtime(asset, runtime, candle)
         for signal in signals:
-            signal_key = self._signal_key(signal)
-            signal_track_key = self._signal_track_key(signal)
-            if runtime.last_signal_keys_by_track.get(signal_track_key) == signal_key:
+            decision = self._evaluate_signal_tracking(runtime, signal)
+            if not decision.allowed:
+                self._print_signal_tracking_skip(signal, decision)
                 continue
 
-            setup_key = self._signal_setup_key(signal)
-            last_setup_ts = runtime.last_signal_setup_ts_by_key.get(setup_key)
-            if last_setup_ts is not None:
-                elapsed_candles = int(
-                    max(0.0, signal.candle_start_ts - last_setup_ts) / candle_seconds()
-                )
-                if elapsed_candles < entry_same_setup_cooldown_candles():
-                    continue
-
-            runtime.last_signal_key = signal_key
-            runtime.last_signal_setup_key = setup_key
-            runtime.last_signal_setup_ts = signal.candle_start_ts
-            runtime.last_signal_keys_by_track[signal_track_key] = signal_key
-            runtime.last_signal_setup_ts_by_key[setup_key] = signal.candle_start_ts
+            self._remember_signal_tracking(runtime, signal, decision)
             self.print_signal(signal)
-
-            if signal.entry_source == "SR_REVERSAL":
-                if not self._execution_enabled():
-                    print(c("[ARM SKIP] execution disabled", Ansi.YELLOW))
-                    self._release_signal_setup_cooldown(runtime, setup_key, signal.candle_start_ts)
-                    continue
-                self._arm_sr_reversal(asset, runtime, signal, setup_key)
-                continue
-
-            if not self._execution_enabled():
-                print(c("[TRADE SKIP] execution disabled", Ansi.YELLOW))
-                continue
-
-            self._queue_signal(signal)
+            self._dispatch_signal(asset, runtime, signal)
 
     def try_seed_history_ticks(self, engine: CandleEngine, items: list[Any]) -> int:
         ticks: list[tuple[float, float]] = []
@@ -3216,6 +2209,7 @@ class DevToolsSocketSniffer:
         source: str,
         items: list[Any],
     ) -> None:
+        asset = normalize_asset_symbol(asset)
         with self._runtime_lock:
             runtime = self.begin_asset_session(asset, session_id)
 
@@ -3237,24 +2231,12 @@ class DevToolsSocketSniffer:
                 if candles_loaded or ticks_loaded:
                     runtime.history_loaded = True
                     self.rebuild_runtime_from_history(runtime)
-                    self._persist_asset_runtime(asset, runtime, force=True)
                     print(c(
                         f"[HISTORY] {asset} session#{session_id} -> loaded "
                         f"{candles_loaded} candles / {ticks_loaded} ticks "
                         f"({policy})",
                         Ansi.BLUE,
                     ))
-                    self.log_event(
-                        "history_loaded",
-                        {
-                            "asset": asset,
-                            "session_id": session_id,
-                            "candles_loaded": candles_loaded,
-                            "ticks_loaded": ticks_loaded,
-                            "policy": policy,
-                            "source": source,
-                        },
-                    )
                 return
 
             if source == "data":
@@ -3263,47 +2245,36 @@ class DevToolsSocketSniffer:
 
                 ticks_loaded = self.try_seed_history_ticks(runtime.engine, items)
                 candles_loaded = 0
-                policy = "ticks-only" if ticks_loaded else "skip-candle-bootstrap"
+                policy = "ticks-only" if ticks_loaded else "no-compatible-data"
+
+                if not ticks_loaded and items_look_like_candles(items):
+                    candles_loaded = self.try_seed_history_candles(
+                        runtime.engine,
+                        items,
+                        strict_spacing=True,
+                    )
+                    policy = (
+                        "strict-candle-bootstrap"
+                        if candles_loaded
+                        else "skip-incompatible-candle-bootstrap"
+                    )
 
                 if candles_loaded or ticks_loaded:
                     runtime.data_loaded = True
                     self.rebuild_runtime_from_history(runtime)
-                    self._persist_asset_runtime(asset, runtime, force=True)
                     print(c(
                         f"[DATA] {asset} session#{session_id} -> loaded "
                         f"{candles_loaded} candles / {ticks_loaded} ticks "
                         f"({policy})",
                         Ansi.BLUE,
                     ))
-                    self.log_event(
-                        "data_loaded",
-                        {
-                            "asset": asset,
-                            "session_id": session_id,
-                            "candles_loaded": candles_loaded,
-                            "ticks_loaded": ticks_loaded,
-                            "policy": policy,
-                            "source": source,
-                        },
-                    )
                 elif items_look_like_candles(items):
                     runtime.data_loaded = True
                     print(c(
-                        f"[DATA] {asset} session#{session_id} -> skipped candle bootstrap to preserve live "
-                        f"{candle_seconds()}s cadence",
+                        f"[DATA] {asset} session#{session_id} -> skipped candle bootstrap "
+                        f"({policy}) for {candle_seconds()}s cadence",
                         Ansi.YELLOW,
                     ))
-                    self.log_event(
-                        "data_loaded",
-                        {
-                            "asset": asset,
-                            "session_id": session_id,
-                            "candles_loaded": 0,
-                            "ticks_loaded": 0,
-                            "policy": policy,
-                            "source": source,
-                        },
-                    )
                 return
 
     def _handle_closed_candle(
@@ -3314,26 +2285,15 @@ class DevToolsSocketSniffer:
         source: str,
     ) -> None:
         runtime.trend.process_closed_candle(runtime.engine.closed_candle_history, candle)
-        runtime.sr.process_closed_candle(runtime.engine.closed_candle_history, candle)
+        if runtime.sr is not None:
+            runtime.sr.process_closed_candle(runtime.engine.closed_candle_history, candle)
         self.print_closed_candle(asset, candle)
         self.print_trend_snapshot(asset, runtime)
         self.maybe_execute_closed_candle_signal(asset, runtime, candle)
-        self.log_event(
-            "candle_close",
-            {
-                "asset": asset,
-                "bucket": int(candle.start_ts),
-                "close": candle.close,
-                "ticks": candle.tick_count,
-                "synthetic": candle.synthetic,
-                "source": source,
-                "phase": runtime.trend.current_phase,
-                "mode": runtime.trend.current_mode,
-            },
-        )
-        self._persist_asset_runtime(asset, runtime, force=True)
+        self._resolve_trade_audits(asset, runtime, candle)
 
     def process_live_tick(self, asset: str, session_id: int, ts: float, price: float) -> None:
+        asset = normalize_asset_symbol(asset)
         with self._runtime_lock:
             runtime = self.begin_asset_session(asset, session_id)
             closed_candles = runtime.engine.ingest_tick(ts, price)
@@ -3341,13 +2301,11 @@ class DevToolsSocketSniffer:
             for closed_candle in closed_candles:
                 self._handle_closed_candle(asset, runtime, closed_candle, source="tick")
 
-            self.maybe_execute_live_sr_reversal(asset, runtime, ts, price)
             self.maybe_print_status(asset)
-            self._persist_asset_runtime(asset, runtime)
 
     def handle_tick_triplets(self, items: list[Any], session_id: int) -> None:
         for asset_raw, ts_raw, price_raw in items:
-            asset = str(asset_raw)
+            asset = normalize_asset_symbol(asset_raw)
             ts = to_float(ts_raw)
             price = to_float(price_raw)
 
@@ -3370,7 +2328,7 @@ class DevToolsSocketSniffer:
             return
 
         asset_raw = obj.get("asset")
-        asset = str(asset_raw) if isinstance(asset_raw, str) else None
+        asset = normalize_asset_symbol(asset_raw) if isinstance(asset_raw, str) else None
 
         if asset and isinstance(obj.get("history"), list):
             self.bootstrap_asset_payload(
@@ -3401,14 +2359,6 @@ class DevToolsSocketSniffer:
             print(c(f"[EVENT] session#{session_id} {event_name}", Ansi.MAGENTA))
             if event_data is not None:
                 print(safe_json_preview(event_data))
-            self.log_event(
-                "control_event",
-                {
-                    "session_id": session_id,
-                    "event_name": event_name,
-                    "preview": safe_json_preview(event_data) if event_data is not None else "",
-                },
-            )
 
         for obj in objects:
             self.handle_object(obj, session_id)
@@ -3485,17 +2435,9 @@ class DevToolsSocketSniffer:
 
     def on_error(self, ws: websocket.WebSocketApp, error: Any) -> None:
         print(c(f"[ERROR] {error}", Ansi.BRIGHT_RED))
-        self.log_event("socket_error", {"message": str(error)})
 
     def on_close(self, ws: websocket.WebSocketApp, close_status_code: Any, close_msg: Any) -> None:
         print(c(f"[CLOSED] {close_status_code} {close_msg}", Ansi.YELLOW))
-        self.log_event(
-            "socket_closed",
-            {
-                "status_code": close_status_code,
-                "message": str(close_msg),
-            },
-        )
 
     def close(self) -> None:
         self._heartbeat_stop.set()
@@ -3509,7 +2451,7 @@ class DevToolsSocketSniffer:
     def connect_once(self, devtools_ws_url: str, target_url: str) -> None:
         self.current_devtools_ws_url = devtools_ws_url
         self.current_target_url = target_url
-        self.reset_runtime_state()
+        self.reset_stream_state()
 
         app = websocket.WebSocketApp(
             devtools_ws_url,
@@ -3530,20 +2472,24 @@ class DevToolsSocketSniffer:
 
         print(c("═" * 84, Ansi.BRIGHT_CYAN))
         print(c("  PO TREND FOUNDATION", Ansi.BRIGHT_CYAN))
-        print(c("  websocket + persistent candle engine + signal hook", Ansi.BRIGHT_CYAN))
+        print(c("  websocket + candle engine + signal hook", Ansi.BRIGHT_CYAN))
         print(c(f"  Candle size   : {size}s", Ansi.BRIGHT_CYAN))
         print(c(f"  Close grace   : {candle_close_grace_seconds():.2f}s", Ansi.BRIGHT_CYAN))
-        print(c(f"  Max candles   : {max_candles()}", Ansi.BRIGHT_CYAN))
-        print(c(f"  Persisted     : {persisted_candle_limit()}", Ansi.BRIGHT_CYAN))
-        print(c(f"  Status every  : {status_print_interval_seconds():.1f}s max", Ansi.BRIGHT_CYAN))
-        print(c(f"  Execution     : {'ON' if self._execution_enabled() else 'OFF'}", Ansi.BRIGHT_CYAN))
-        print(c(f"  Dry run       : {'ON' if self._bool_param('executor_dry_run', True) else 'OFF'}", Ansi.BRIGHT_CYAN))
+        print(c(f"  Expiry        : {self._signal_expiry()}", Ansi.BRIGHT_CYAN))
         print(c(f"  Trades/signal : {trades_per_signal()}", Ansi.BRIGHT_CYAN))
-        print(c(f"  Side flip     : {'ON' if reverse_trade_side_enabled() else 'OFF'}", Ansi.BRIGHT_CYAN))
-        print(c(f"  S/R signals   : {'ON' if get_bool_param('sr_signals_enabled', True) else 'OFF'}", Ansi.BRIGHT_CYAN))
-        print(c(f"  Leg filter    : min={trend_min_leg_points():.1f}pt max={trend_max_leg_points():.1f}pt (0=off)", Ansi.BRIGHT_CYAN))
-        print(c(f"  Config        : {PARAM_MANAGER.config_path()}", Ansi.BRIGHT_CYAN))
-        print(c(f"  Runtime state : {runtime_state_dir()}", Ansi.BRIGHT_CYAN))
+        print(c(f"  Parallel sigs : {'ON' if self._allow_parallel_strategy_signals() else 'OFF'}", Ansi.BRIGHT_CYAN))
+        print(c(f"  Debug reasons : {'ON' if self._debug_reason_logging() else 'OFF'}", Ansi.BRIGHT_CYAN))
+        print(c(f"  Trend swings  : L{trend_swing_left_bars()} / R{trend_swing_right_bars()}", Ansi.BRIGHT_CYAN))
+        if self._sr_enabled():
+            print(c(
+                f"  S/R swings    : L{sr_swing_left_bars()} / "
+                f"R{sr_swing_right_bars()}",
+                Ansi.BRIGHT_CYAN,
+            ))
+        else:
+            print(c("  S/R           : OFF", Ansi.BRIGHT_CYAN))
+        print(c(f"  Execution     : {'ON' if self._execution_enabled() else 'OFF'}", Ansi.BRIGHT_CYAN))
+        print(c(f"  Dry run       : {'ON' if self._bool_param('executor_dry_run') else 'OFF'}", Ansi.BRIGHT_CYAN))
         print(c("  Asset mode    : dynamic per asset seen in stream", Ansi.BRIGHT_CYAN))
         print(c("═" * 84, Ansi.BRIGHT_CYAN))
 
@@ -3569,7 +2515,8 @@ class DevToolsSocketSniffer:
 # =============================================================================
 
 if __name__ == "__main__":
-    instance_guard = SingleInstanceGuard(os.path.join(runtime_state_dir(), "app.lock"))
+    configure_console_output()
+    instance_guard = SingleInstanceGuard(app_lock_path())
     if not instance_guard.acquire():
         print(c("[STARTUP BLOCKED] Another MoneyGlitch app.py instance is already running.", Ansi.BRIGHT_RED))
         raise SystemExit(1)

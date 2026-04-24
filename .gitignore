@@ -1,3 +1,6 @@
 __pycache__/
-runtime_data/
 *.pyc
+.ruff_cache/
+.pytest_cache/
+.venv/
+app.lock

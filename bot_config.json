@@ -1,65 +1,47 @@
 {
-  "meta": {
-    "config_version": 1
+  "market": {
+    "candle_seconds": 5,
+    "candle_close_grace_seconds": 0.2
   },
-  "market_data": {
-    "candle_seconds": 15,
-    "candle_close_grace_seconds": 0.2,
-    "max_candles": 1200,
-    "persisted_candle_limit": 1500,
-    "status_print_interval_seconds": 0.35,
-    "state_flush_interval_seconds": 1.0
-  },
-  "signal_logic": {
-    "signal_expiry": "15S",
+  "signals": {
     "trades_per_signal": 5,
-    "entry_same_setup_cooldown_candles": 2,
-    "trend_swing_left_bars": 4,
-    "trend_swing_right_bars": 2,
-    "trend_retest_buffer_points": 4,
-    "trend_extension_buffer_points": 15,
-    "trend_displacement_buffer_points": 2,
-    "trend_followthrough_buffer_points": 4,
-    "trend_range_reaction_limit": 4,
-    "trend_resumption_buffer_points": 4,
-    "trend_pullback_activation_ratio": 0.06,
-    "trend_deep_pullback_ratio": 0.35,
-    "trend_displacement_body_ratio": 0.45,
-    "trend_min_leg_points": 12,
-    "trend_max_leg_points": 90,
-    "reverse_trade_side": false,
-    "replace_shelf_on_continuation_break": true
+    "signal_expiry": "15S",
+    "allow_parallel_strategy_signals": true
+  },
+  "debug": {
+    "debug_reason_logging": true
+  },
+  "trend": {
+    "trend_swing_left_bars": 12,
+    "trend_swing_right_bars": 3
   },
   "support_resistance": {
-    "sr_signals_enabled": true,
-    "sr_zone_lookback_candles": 30,
-    "sr_swing_left_bars": 4,
-    "sr_swing_right_bars": 3,
-    "sr_zone_half_width_points": 20,
-    "sr_zone_merge_distance_points": 15,
-    "sr_zone_min_touches": 3,
-    "sr_level_reaction_confirm_points": 4,
-    "sr_level_break_confirm_points": 5,
-    "sr_allow_inverse_logic": true,
-    "sr_allow_regular_continuation": true,
-    "sr_allow_break_continuation": true,
-    "sr_router_skip_middle_trades": true,
-    "sr_router_log_decisions": true
+    "sr_enabled": true,
+    "sr_swing_left_bars": 6,
+    "sr_swing_right_bars": 3
   },
-  "execution": {
-    "execution_enabled": true,
-    "executor_mode": "demo",
-    "executor_dry_run": false,
+  "executor": {
     "executor_skip_asset_if_cached": true,
     "executor_ignore_asset_switching": false,
+    "executor_invert_click_side": false,
     "executor_skip_expiry_if_cached": true,
-    "executor_post_action_delay_seconds": 0.05,
-    "executor_ui_stabilize_delay_seconds": 0.04,
-    "executor_retry_backoff_seconds": 0.15,
+    "executor_post_action_delay_seconds": 0.03,
+    "executor_ui_stabilize_delay_seconds": 0.05,
+    "executor_retry_backoff_seconds": 0.1,
     "executor_max_signal_age_seconds": 2.0,
+    "executor_max_signal_age_minimum_seconds": 0.25,
+    "executor_max_signal_age_expiry_floor_seconds": 0.35,
+    "executor_max_signal_age_expiry_fraction": 0.75,
     "executor_max_execution_attempts": 2,
     "executor_queue_max_pending_trades": 32,
-    "executor_log_worker_results": false
+    "executor_queue_max_pending_trades_minimum": 5,
+    "executor_queue_get_timeout_seconds": 0.25,
+    "executor_worker_join_timeout_seconds": 2.0,
+    "executor_page_reset_delay_seconds": 0.1,
+    "executor_devtools_host": "127.0.0.1",
+    "executor_devtools_port": 9222,
+    "executor_http_timeout_seconds": 3.0,
+    "executor_ws_timeout_seconds": 10.0
   },
   "risk": {
     "trade_amount_mode": "keep_current",
@@ -67,9 +49,9 @@
     "balance_percent_per_trade": 1.0,
     "amount_decimals": 2
   },
-  "runtime": {
-    "persist_runtime_state": true,
-    "event_log_enabled": true,
-    "runtime_state_dir": "runtime_data"
+  "execution": {
+    "execution_enabled": true,
+    "executor_mode": "demo",
+    "executor_dry_run": false
   }
 }
